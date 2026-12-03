@@ -174,6 +174,29 @@ jobs:
               --generate-notes
           fi
 
+      # Tell the market index to rebuild now instead of waiting for its cron.
+      # That cron is unreliable: the index repository's scheduled run has never
+      # fired. When MARKET_TOKEN is absent this step is a no-op, so a repository
+      # without the secret still works — the release simply appears later.
+      - name: Ask the market index to rebuild
+        continue-on-error: true
+        env:
+          MARKET_TOKEN: ${{ secrets.MARKET_TOKEN }}
+        run: |
+          if [ -z "$MARKET_TOKEN" ]; then
+            echo 'MARKET_TOKEN is not set; the index will pick this up on its next scan'
+            exit 0
+          fi
+          printf '{"event_type":"npm-release"}' |
+            curl --silent --show-error --fail \
+              --request POST \
+              --header "Authorization: Bearer $MARKET_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              --header 'X-GitHub-Api-Version: 2022-11-28' \
+              --data-binary @- \
+              https://api.github.com/repos/skillre/dsh-plugin-market/dispatches
+          echo 'market index rebuild requested'
+
   bootstrap-required:
     needs: verify
     if: ${{ vars.NPM_TRUSTED_PUBLISHING_READY != 'true' }}
