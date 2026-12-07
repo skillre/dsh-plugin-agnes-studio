@@ -2253,6 +2253,126 @@ try {
     check('browser-stack-deep-chain', `6 versions, ${String(chain.length)} records, rail unclipped, ${String(seen.size)} swipe stops, height constant`)
   }
 
+  // 15c. The settings section is a PAGE, not a pane: it must scroll with the
+  //      shell's options pane.
+  //
+  //      The studio page owns a fixed height with `overflow: hidden` because it
+  //      splits into two independent scroll panes. The shared root rule once
+  //      applied that to the settings section too, which clipped every provider
+  //      below the fold and made the whole settings dialog unscrollable — the
+  //      exact thing this check measures. The assertion is on geometry and real
+  //      scrolling, not on a CSS statement: the options pane must have more
+  //      content than it can show, and setting `scrollTop` must actually move it
+  //      far enough to reveal the save row at the bottom.
+  {
+    const openedMenu = await cdp.evaluate(
+      `(() => { const b = [...document.querySelectorAll('button')].find((n) => n.getAttribute('aria-label') === '账号菜单'); if (!b) return 'no menu'; b.click(); return 'clicked' })()`,
+    )
+    if (openedMenu !== 'clicked') throw new Error(`could not open the account menu: ${String(openedMenu)}`)
+    await until(cdp.evaluate, `document.querySelectorAll('[role=menuitem]').length > 0`, 'the account menu to open', 10_000)
+    const openedItem = await cdp.evaluate(
+      `(() => { const item = [...document.querySelectorAll('[role=menuitem]')].find((n) => n.textContent.includes('设置')); if (!item) return 'no item'; item.click(); return 'clicked' })()`,
+    )
+    if (openedItem !== 'clicked') throw new Error(`could not open settings: ${String(openedItem)}`)
+    await until(
+      cdp.evaluate,
+      `document.querySelector('[data-document-portal] [role=dialog]') !== null`,
+      'the settings dialog',
+      15_000,
+    )
+    const picked = await cdp.evaluate(
+      `(() => {
+        const portal = document.querySelector('[data-document-portal]');
+        const button = [...portal.querySelectorAll('button')].find((n) => n.textContent.trim() === '多媒体工作室');
+        if (!button) return 'no nav entry';
+        button.click();
+        return 'clicked';
+      })()`,
+    )
+    if (picked !== 'clicked') throw new Error(`could not open the plugin settings section: ${String(picked)}`)
+    await until(
+      cdp.evaluate,
+      `document.querySelector('[data-document-portal] .agnesSet') !== null`,
+      'the plugin settings section',
+      15_000,
+    )
+    // Wait for the loaded page, not just the section element: the section renders
+    // a loading line first, and measuring that would report a page shorter than
+    // its pane with nothing to prove.
+    await until(
+      cdp.evaluate,
+      `document.querySelector('[data-document-portal] .agnesSet__foot') !== null`,
+      'the plugin settings content to load',
+      15_000,
+    )
+    const scrollState = JSON.parse(
+      await cdp.evaluate(
+        `(() => {
+          const portal = document.querySelector('[data-document-portal]');
+          const set = portal.querySelector('.agnesSet');
+          const options = set.closest('.VOzbGW_options');
+          if (!options) return JSON.stringify({ error: 'no options pane' });
+          const setStyle = getComputedStyle(set);
+          const optionsStyle = getComputedStyle(options);
+          options.scrollTop = 0;
+          const before = options.scrollTop;
+          options.scrollTop = 240;
+          const after = options.scrollTop;
+          const foot = set.querySelector('.agnesSet__foot');
+          const optionsBox = options.getBoundingClientRect();
+          options.scrollTop = options.scrollHeight;
+          const footBox = foot ? foot.getBoundingClientRect() : null;
+          const footVisible = footBox !== null && footBox.bottom <= optionsBox.bottom + 2 && footBox.top >= optionsBox.top - 2;
+          options.scrollTop = 0;
+          return JSON.stringify({
+            setOverflowY: setStyle.overflowY,
+            setHeight: Math.round(set.getBoundingClientRect().height),
+            setScrollHeight: set.scrollHeight,
+            optionsOverflowY: optionsStyle.overflowY,
+            optionsClientHeight: options.clientHeight,
+            optionsScrollHeight: options.scrollHeight,
+            scrolledBy: Math.round(after - before),
+            footVisible,
+          });
+        })()`,
+      ),
+    )
+    if (scrollState.error !== undefined) throw new Error(scrollState.error)
+    if (scrollState.setOverflowY === 'hidden') {
+      throw new Error('the settings section clips its own overflow, so the dialog cannot scroll')
+    }
+    if (scrollState.setHeight < scrollState.setScrollHeight - 1) {
+      throw new Error(`the settings section is shorter than its content: ${String(scrollState.setHeight)} < ${String(scrollState.setScrollHeight)}`)
+    }
+    if (scrollState.optionsOverflowY !== 'auto' && scrollState.optionsOverflowY !== 'scroll') {
+      throw new Error(`the settings options pane is not a scroll container: ${String(scrollState.optionsOverflowY)}`)
+    }
+    if (!(scrollState.optionsScrollHeight > scrollState.optionsClientHeight)) {
+      throw new Error('the settings content fits its pane; the check needs a taller page to prove scrolling')
+    }
+    if (scrollState.scrolledBy <= 0) throw new Error('setting scrollTop did not move the settings pane')
+    if (!scrollState.footVisible) throw new Error('the save row never became visible after scrolling to the bottom')
+    await cdp.shot('17-settings-top.png')
+    await cdp.evaluate(
+      `(() => { const options = document.querySelector('[data-document-portal] .agnesSet').closest('.VOzbGW_options'); options.scrollTop = options.scrollHeight; return true })()`,
+    )
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    await cdp.shot('17b-settings-scrolled.png')
+    check(
+      'browser-settings-scroll',
+      `${String(scrollState.optionsClientHeight)}px pane / ${String(scrollState.optionsScrollHeight)}px content, save row reachable`,
+    )
+    await cdp.evaluate(
+      `(() => { const close = [...document.querySelectorAll('[data-document-portal] button')].find((n) => n.textContent.trim() === '关闭'); if (!close) return 'no close'; close.click(); return 'closed' })()`,
+    )
+    await until(
+      cdp.evaluate,
+      `document.querySelector('[data-document-portal] [role=dialog]') === null`,
+      'the settings dialog to close',
+      10_000,
+    )
+  }
+
   // 16. Multi-select deletion, end to end.
   //
   //     Destructive on purpose, and therefore LAST: every check that needs stored

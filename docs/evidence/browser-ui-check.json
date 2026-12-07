@@ -1,5 +1,5 @@
 {
-  "at": "2026-12-07T14:50:49.792Z",
+  "at": "2026-12-07T15:12:47.680Z",
   "dsh": "unknown",
   "checks": [
     "browser-app-boot",
@@ -35,6 +35,7 @@
     "browser-running-jobs-idle: no phantom in-flight UI",
     "display-detail-image: docs/DETAIL*.md + docs/preview*.svg present in the packed tarball",
     "browser-stack-deep-chain: 6 versions, 6 records, rail unclipped, 5 swipe stops, height constant",
+    "browser-settings-scroll: 655px pane / 1029px content, save row reachable",
     "browser-multiselect-delete: 6 records in one batch, index and files gone",
     "browser-console-clean"
   ]

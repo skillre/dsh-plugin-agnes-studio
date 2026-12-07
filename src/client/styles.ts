@@ -62,7 +62,15 @@ export const STUDIO_CSS = `
   --a-accent-2: ${ACCENT_VIDEO};
   --a-accent-soft: color-mix(in srgb, var(--a-accent) 12%, transparent);
   --a-accent-line: color-mix(in srgb, var(--a-accent) 42%, transparent);
+}
 
+/* The studio page fills the centre column and owns two scrolling panes.
+   The SETTINGS page must not do this: DSH's settings shell already provides
+   its own scrolling area (the options pane), so a section with height: 100%
+   and overflow: hidden clipped every provider below the fold and made the
+   whole settings page unscrollable. Content height is therefore the section's
+   job; only the studio page claims a fixed height. */
+.agnes {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1867,6 +1875,7 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   box-sizing: border-box;
   color: var(--a-fg);
   font-size: 13px;
+  line-height: 1.55;
 }
 .agnesSet__head { display: flex; flex-direction: column; gap: 5px; }
 .agnesSet__titleRow { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }

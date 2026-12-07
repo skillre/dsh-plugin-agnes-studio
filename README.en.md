@@ -276,7 +276,7 @@ the command above if you no longer want the files.
 - Packed tarball installed into a disposable isolated profile: `--dump-config` composition, bounded
   real startup, authenticated `/api` calls, a real image generation downloaded through the media
   route, records and files surviving a restart, and the file disappearing after deletion.
-- Real headless Chrome driving the DSH Web app — 51 checks (the two retry, three continue-editing and
+- Real headless Chrome driving the DSH Web app — 52 checks (the two retry, three continue-editing and
   twelve version-stack checks need a real API key; without one they are skipped and reported as such): sidebar entry, panel render, the
   two-pane layout (measured: both panes side by side, the composer not spanning the panel), the
   model-derived controls **and their shape** (four resolutions are a segmented control, eight ratios
@@ -290,7 +290,9 @@ the command above if you no longer want the files.
   the gallery header keeps one labelled expand button, no rail is left behind, and the gallery really
   grows from 728px to 1116px), **multi-select deletion** (cards become checkboxes, card actions are no
   longer clickable, select-all counts records rather than cards, and the commit empties both the index
-  and the matching media files), and a **retry rendering in place** (the failed record's
+  and the matching media files), the **settings page really scrolling** (the section is no longer clipped by a fixed
+  height; the shell's own scroll pane moves from top to bottom and the save row becomes visible),
+  and a **retry rendering in place** (the failed record's
   own card becomes the progress card, zero placeholder cards, no duplicated background banner, the
   card count unchanged, and the same record settling in its original slot), and **continue editing**
   (the prompt restored, the source thumbnail shown, the card count unchanged, the submit button
