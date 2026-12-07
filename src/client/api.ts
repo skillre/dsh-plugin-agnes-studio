@@ -15,6 +15,9 @@ import {
   type MediaKind,
   type ModelConfig,
   type ModelsConfig,
+  type ProviderConfig,
+  type ProviderTestResult,
+  type ProvidersConfig,
   type StudioResult,
   type StudioState,
 } from '../types.js'
@@ -69,6 +72,18 @@ export interface ClientApi {
   models(signal?: AbortSignal): Promise<ModelsConfig>
   /** Persist a catalog; `null` resets to the shipped one. */
   saveModels(models: readonly ModelConfig[] | null, signal?: AbortSignal): Promise<ModelsConfig>
+  /** Read the provider configuration (Settings page). */
+  providers(signal?: AbortSignal): Promise<ProvidersConfig>
+  /** Replace the provider list plus default model keys. */
+  saveProviders(
+    providers: readonly ProviderConfig[],
+    defaults?: { image?: string; video?: string },
+    signal?: AbortSignal,
+  ): Promise<ProvidersConfig>
+  /** Write or clear one provider secret (`null` clears). */
+  setProviderKey(id: string, role: 'apiKey' | 'secretKey', value: string | null, signal?: AbortSignal): Promise<ProvidersConfig>
+  /** Validate one provider locally, optionally live. */
+  testProvider(id: string, live?: boolean, signal?: AbortSignal): Promise<ProviderTestResult>
 }
 
 /** Unwrap one endpoint result, converting a failure into a thrown error. */
@@ -90,6 +105,7 @@ function normalizeState(value: StudioState): StudioState {
     // back to its built-in table rather than rendering no model controls.
     models: Array.isArray(value?.models) ? value.models : [],
     modelsCustom: value?.modelsCustom === true,
+    providers: Array.isArray(value?.providers) ? value.providers : [],
     upstreamModels: Array.isArray(value?.upstreamModels) ? value.upstreamModels : [],
     ...(typeof value?.upstreamModelsError === 'string' ? { upstreamModelsError: value.upstreamModelsError } : {}),
     generations: Array.isArray(value?.generations) ? value.generations : [],
@@ -160,6 +176,34 @@ export function createApi(connection: ClientConnectionLike, lifetime: AbortSigna
       const result = await call({ action: 'saveModels', models }, signal)
       if (result.models === undefined) throw new ActionError('invalid-response', 'Host 没有返回保存后的模型目录。')
       return result.models
+    },
+    async providers(signal) {
+      const result = await call({ action: 'providers' }, signal)
+      if (result.providers === undefined) throw new ActionError('invalid-response', 'Host 没有返回供应商配置。')
+      return result.providers
+    },
+    async saveProviders(providers, defaults, signal) {
+      const result = await call(
+        {
+          action: 'saveProviders',
+          providers,
+          ...(defaults?.image === undefined ? {} : { defaultImageModel: defaults.image }),
+          ...(defaults?.video === undefined ? {} : { defaultVideoModel: defaults.video }),
+        },
+        signal,
+      )
+      if (result.providers === undefined) throw new ActionError('invalid-response', 'Host 没有返回保存后的供应商配置。')
+      return result.providers
+    },
+    async setProviderKey(id, role, value, signal) {
+      const result = await call({ action: 'setProviderKey', id, role, value }, signal)
+      if (result.providers === undefined) throw new ActionError('invalid-response', 'Host 没有返回供应商配置。')
+      return result.providers
+    },
+    async testProvider(id, live, signal) {
+      const result = await call({ action: 'testProvider', id, ...(live === true ? { live: true } : {}) }, signal)
+      if (result.test === undefined) throw new ActionError('invalid-response', 'Host 没有返回测试结果。')
+      return result.test
     },
   }
 }

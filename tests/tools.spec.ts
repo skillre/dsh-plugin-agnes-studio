@@ -125,7 +125,7 @@ describe('tool result text', () => {
 
   it('tells the model where a video can be found instead of implying it is visible', () => {
     const text = describeGeneration({ ...generation, kind: 'video', asset: { src: '/api/x', mediaType: 'video/mp4', bytes: 10 } })
-    expect(text).toContain('Agnes Studio panel')
+    expect(text).toContain('Media Studio panel')
   })
 })
 

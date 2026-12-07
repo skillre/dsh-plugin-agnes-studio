@@ -1,16 +1,17 @@
-# One Host row for this bundle. The Host half owns the API key resolution, the
-# generation store, the upstream Agnes calls and the two authenticated Connection
-# routes; the Client half of the same package registers the sidebar entry and the
-# studio page.
+# One Host row for this bundle. The Host half owns provider/model configuration,
+# credential resolution, the generation store, the upstream driver calls and the
+# two authenticated Connection routes; the Client half of the same package
+# registers the sidebar entry, the studio page and the Settings section.
 #
 # Every config key is optional and schema-validated at mount time; the user's
-# profile may override this row's configuration (see README). The API key is
-# deliberately NOT here: it is a secret, resolved through DSH credentials (or the
-# AGNES_API_KEY environment variable) at each operation.
+# profile may override this row's configuration (see README). Secrets are
+# deliberately NOT here: a provider names a credential REFERENCE (an environment
+# name), and the value lives in the DSH credentials store (or that environment).
 - insert:
     - id: skillre-agnes-studio
       name: '@skillre/dsh-plugin-agnes-studio'
       config:
+        # LEGACY single-vendor fields: only read when `providers` is empty.
         # Agnes API root, without a trailing slash.
         baseUrl: https://apihub.agnes-ai.com/v1
         # Credential reference resolved through the DSH credentials service.
@@ -21,11 +22,37 @@
         # (falling back to ~/.dsh/agnes-studio), which keeps an isolated profile's
         # data inside that profile. Must be a directory this plugin owns.
         dataDir: ''
-        # Register the agnes_image / agnes_video model tools.
+        # Register media_image / media_video plus the media_provider_* tools.
+        # The deprecated agnes_image / agnes_video aliases stay registered in 0.9.
         enableTools: true
+        # ── Multi-provider configuration (recommended: edit in DSH Settings) ──
+        # One entry per image/video vendor. VOLATILE: saving applies to the running
+        # plugin without a restart. Empty means "synthesize one built-in Agnes
+        # provider from the legacy fields below", so an upgraded profile keeps
+        # working with no migration.
+        #
+        # Example entry:
+        #   - id: ark
+        #     label: 火山方舟
+        #     driver: ark                 # agnes | ark | dashscope | openai | kling
+        #     baseUrl: ''                 # empty = driver default
+        #     apiKeyEnv: ARK_API_KEY      # credential reference, never the key
+        #     models:
+        #       - id: doubao-seedream-4-0-250828
+        #         kind: image
+        #         sizes: [1K, 2K, 4K]
+        #         ratios: ['1:1', '16:9', '9:16']
+        providers: []
+        # Qualified default model keys (`provider/model`); empty = first available.
+        defaultImageModel: ''
+        defaultVideoModel: ''
+        # The LEGACY single-vendor model catalog. Only used when `providers` is
+        # empty; kept for an older profile and for a one-release compatibility
+        # window.
+        #
         # The model catalog offered to the panel and the model tools.
         #
-        # EDIT THIS FROM DSH SETTINGS → AGNES STUDIO. It is a VOLATILE field: a
+        # EDIT THIS FROM DSH SETTINGS → MEDIA STUDIO. It is a VOLATILE field: a
         # save is committed into the running plugin without a restart, so live
         # generations survive and the tool schemas are rebuilt. An empty list is
         # the sentinel for the five built-in models, which is what keeps Reset a

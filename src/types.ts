@@ -53,6 +53,20 @@ export const VIDEO_SECONDS: readonly number[] = [4, 5, 6, 7, 8, 9, 10, 11, 12]
 export interface ModelSpec {
   /** Exact model id sent to the API. */
   readonly id: string
+  /**
+   * Owning provider id.
+   *
+   * Absent on the shipped legacy catalog (which belongs to the implicit `agnes`
+   * provider) and on records written before providers existed; the provider
+   * catalog fills it for everything the dashboard renders.
+   */
+  readonly providerId?: string
+  /** Display name of the owning provider, snapshotted for the picker. */
+  readonly providerLabel?: string
+  /** `providerId/modelId`, the value the dashboard and the tools select. */
+  readonly key?: string
+  /** Parsed model-level extra request fields, merged by the driver. */
+  readonly extra?: Readonly<Record<string, unknown>>
   /** Which capability this model provides. */
   readonly kind: MediaKind
   /** Display name for the dashboard. */
@@ -427,6 +441,8 @@ export interface ImageRequest {
   readonly prompt: string
   /** Model id; must be an image model. */
   readonly model: string
+  /** Explicit provider id; absent means "resolve from the catalog". */
+  readonly provider?: string
   /** Resolution tier. */
   readonly size: ImageSize
   /** Aspect ratio. */
@@ -441,6 +457,8 @@ export interface VideoRequest {
   readonly prompt: string
   /** Model id; must be a video model. */
   readonly model: string
+  /** Explicit provider id; absent means "resolve from the catalog". */
+  readonly provider?: string
   /** Generation mode; selects which media fields are legal. */
   readonly mode: VideoMode
   /** Resolution tier; Flash accepts only 720P. */
@@ -497,6 +515,12 @@ export interface Generation {
   readonly model: string
   /** The exact prompt submitted. */
   readonly prompt: string
+  /** Provider that produced this record, when known. */
+  readonly provider?: string
+  /** Provider display name at generation time, surviving a later deletion. */
+  readonly providerLabel?: string
+  /** Driver that produced this record, for diagnostics. */
+  readonly driver?: string
   /** Parameters actually sent, for the detail view. */
   readonly params: Record<string, string | number | boolean | null>
   /** ISO timestamp of creation. */
@@ -561,6 +585,10 @@ export interface RunningJob {
   readonly kind: MediaKind
   readonly prompt: string
   readonly model: string
+  /** Provider id the job runs against. */
+  readonly provider?: string
+  /** Provider display name, for the card while the job runs. */
+  readonly providerLabel?: string
   /** When the Host started the job. */
   readonly startedAt: string
   /** The record this job replaces on settle, when it is a retry. */
@@ -605,6 +633,8 @@ export interface StudioState {
   readonly models: readonly ModelSpec[]
   /** Whether the active catalog is a user list instead of the shipped default. */
   readonly modelsCustom: boolean
+  /** Providers the panel groups models by; key state is deliberately absent. */
+  readonly providers?: readonly ProviderSummary[]
   /** Model ids the upstream catalog reported, when the probe succeeded. */
   readonly upstreamModels: readonly string[]
   /** Whether the upstream model probe failed. */
@@ -721,6 +751,30 @@ export type StudioRequest =
    * settings service, and answers with the resulting live catalog.
    */
   | { readonly action: 'saveModels'; readonly models: readonly ModelConfig[] | null }
+  /** Read every configured provider plus driver metadata, key state and defaults. */
+  | { readonly action: 'providers' }
+  /**
+   * Replace the whole provider list (the Settings page saves one draft batch).
+   *
+   * `defaultImageModel` / `defaultVideoModel` are qualified model keys; an empty
+   * string clears the explicit default. They are omitted when the caller did not
+   * edit them.
+   */
+  | {
+      readonly action: 'saveProviders'
+      readonly providers: readonly ProviderConfig[]
+      readonly defaultImageModel?: string
+      readonly defaultVideoModel?: string
+    }
+  /** Write or clear one provider secret; `null` clears it. */
+  | {
+      readonly action: 'setProviderKey'
+      readonly id: string
+      readonly role: 'apiKey' | 'secretKey'
+      readonly value: string | null
+    }
+  /** Validate one provider locally, and optionally against the live endpoint. */
+  | { readonly action: 'testProvider'; readonly id: string; readonly live?: boolean }
 
 /** The Host's answer to one request. */
 export interface StudioResult {
@@ -731,4 +785,390 @@ export interface StudioResult {
   readonly prompt?: string
   /** The live catalog, when the request read or wrote it. */
   readonly models?: ModelsConfig
+  /** Provider configuration, when the request read or wrote it. */
+  readonly providers?: ProvidersConfig
+  /** One provider connection test result. */
+  readonly test?: ProviderTestResult
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Providers: multiple image/video suppliers behind one studio
+// ════════════════════════════════════════════════════════════════════════════
+
+/** Upper bounds that keep a hand-edited Settings file from exploding the UI. */
+export const MAX_PROVIDERS = 12
+export const MAX_MODELS_PER_PROVIDER = 30
+export const MAX_TOTAL_MODELS = 120
+
+/** The implicit provider that the legacy single-vendor configuration maps to. */
+export const DEFAULT_PROVIDER_ID = 'agnes'
+
+/** Provider id shape: lowercase, digits and inner hyphens. */
+export const PROVIDER_ID_PATTERN = /^[a-z][a-z0-9-]{1,31}$/
+
+/** Method used to authenticate against a provider endpoint. */
+export type ProviderAuthKind = 'auto' | 'bearer' | 'header' | 'query' | 'jwt-hmac' | 'none'
+
+/** Every auth kind a provider may select; `auto` means "the driver decides". */
+export const PROVIDER_AUTH_KINDS: readonly ProviderAuthKind[] = ['auto', 'bearer', 'header', 'query', 'jwt-hmac', 'none']
+
+/** Whether a wire value is a supported auth kind. */
+export function isProviderAuthKind(value: unknown): value is ProviderAuthKind {
+  return typeof value === 'string' && (PROVIDER_AUTH_KINDS as readonly string[]).includes(value)
+}
+
+/**
+ * One model as the user configures it under a provider.
+ *
+ * Same capability fields as the legacy {@link ModelConfig}, plus `extra`: a JSON
+ * object text of request fields merged by the driver AFTER its own mapping (for
+ * `quality`, `watermark`, `negative_prompt`, `fps`, …). Empty text means none.
+ */
+export interface ProviderModelConfig {
+  readonly id: string
+  readonly kind: MediaKind
+  readonly label: string
+  readonly note: string
+  readonly sizes: readonly string[]
+  readonly ratios: readonly string[]
+  readonly modes: readonly string[]
+  readonly seconds: readonly number[]
+  readonly maxImages: number
+  readonly supportsVideoReference: boolean
+  readonly supportsAudioReference: boolean
+  /** JSON object text of extra request fields; empty means none. */
+  readonly extra: string
+}
+
+/**
+ * One configured provider, exactly as stored in DSH settings.
+ *
+ * Secrets never appear here: `apiKeyEnv`/`secretKeyEnv` are credential REFERENCE
+ * names resolved through the DSH credentials service (which also falls back to
+ * the process environment). Empty reference names are derived from `id`.
+ */
+export interface ProviderConfig {
+  readonly id: string
+  readonly label: string
+  /** Driver id: `agnes`, `ark`, `dashscope`, `openai`, `kling`, … */
+  readonly driver: string
+  /** Endpoint override; empty means the driver's default. */
+  readonly baseUrl: string
+  readonly enabled: boolean
+  /** Credential reference for the primary secret. */
+  readonly apiKeyEnv: string
+  /** Credential reference for the second secret (JWT signers only). */
+  readonly secretKeyEnv: string
+  readonly authType: ProviderAuthKind
+  readonly headerName: string
+  readonly headerPrefix: string
+  readonly queryParam: string
+  /** Allow http:// and private-network base URLs (local inference servers). */
+  readonly allowPrivate: boolean
+  /** JSON object text of static non-secret headers. */
+  readonly headers: string
+  /** JSON object text of driver-specific parameters. */
+  readonly params: string
+  /** Per-provider operation timeout; 0 means the driver default. */
+  readonly timeoutMs: number
+  readonly models: readonly ProviderModelConfig[]
+}
+
+/** One credential reference's state, never its value. */
+export interface ProviderKeyStatus {
+  readonly configured: boolean
+  readonly source?: string
+  readonly writable: boolean
+  readonly masked?: string
+}
+
+/** Key state for every secret role a driver needs. */
+export interface ProviderKeyStatuses {
+  readonly apiKey: ProviderKeyStatus
+  readonly secretKey?: ProviderKeyStatus
+}
+
+/** The auth capabilities a driver advertises to the Settings page. */
+export interface DriverAuthInfo {
+  readonly defaultKind: ProviderAuthKind
+  readonly supported: readonly ProviderAuthKind[]
+  readonly defaultHeader?: string
+  readonly defaultQueryParam?: string
+  readonly secretRoles: readonly ('apiKey' | 'secretKey')[]
+}
+
+/** One driver as the Settings page and the agent tools see it. */
+export interface DriverInfo {
+  readonly id: string
+  readonly label: string
+  readonly kinds: readonly MediaKind[]
+  readonly defaultBaseUrl: string
+  readonly defaultTimeoutMs: number
+  readonly auth: DriverAuthInfo
+  /** Prefilled models for the add-provider wizard. */
+  readonly defaultModels: readonly ProviderModelConfig[]
+}
+
+/** A provider as the studio page's lightweight summary needs it (no key state). */
+export interface ProviderSummary {
+  readonly id: string
+  readonly label: string
+  readonly driver: string
+  readonly enabled: boolean
+  readonly modelCount: number
+}
+
+/** One provider as the Settings page reads it: config, live models, key state. */
+export interface ProviderView {
+  readonly config: ProviderConfig
+  /** Normalized models with `providerId`/`key` filled in. */
+  readonly models: readonly ModelSpec[]
+  readonly keys: ProviderKeyStatuses
+  /** Result of the last explicit connection test in this process, when any. */
+  readonly status?: {
+    readonly ok: boolean
+    readonly checkedAt: string
+    readonly message: string
+  }
+}
+
+/** The whole provider configuration, as the Settings page and tools read it. */
+export interface ProvidersConfig {
+  readonly providers: readonly ProviderView[]
+  /** Qualified model keys; empty string means "first enabled model of the kind". */
+  readonly defaults: { readonly image: string; readonly video: string }
+  /** Built-in driver catalog, for the add-provider wizard and agent tools. */
+  readonly drivers: readonly DriverInfo[]
+  /** The provider synthesized from the legacy fields, when no providers are set. */
+  readonly builtinProvider?: ProviderConfig
+  /** Whether a user list is active rather than the synthesized built-in one. */
+  readonly custom: boolean
+  readonly writable: boolean
+  readonly writeError?: string
+}
+
+/** One check in a provider test result. */
+export interface ProviderTestCheck {
+  readonly name: string
+  readonly ok: boolean
+  readonly detail?: string
+}
+
+/** The result of validating (and optionally probing) one provider. */
+export interface ProviderTestResult {
+  readonly ok: boolean
+  readonly checks: readonly ProviderTestCheck[]
+}
+
+/** A provider entry with no user overrides, ready for the add-provider wizard. */
+export function emptyProviderConfig(driver: DriverInfo, id = ''): ProviderConfig {
+  return {
+    id,
+    label: '',
+    driver: driver.id,
+    baseUrl: '',
+    enabled: true,
+    apiKeyEnv: '',
+    secretKeyEnv: '',
+    authType: 'auto',
+    headerName: 'Authorization',
+    headerPrefix: '',
+    queryParam: 'key',
+    allowPrivate: false,
+    headers: '',
+    params: '',
+    timeoutMs: 0,
+    models: driver.defaultModels.map((model) => ({ ...model })),
+  }
+}
+
+/** The qualified key the dashboard and the tools use for one model. */
+export function modelKey(providerId: string, modelId: string): string {
+  return `${providerId}/${modelId}`
+}
+
+/**
+ * Split a qualified model key.
+ *
+ * Only the FIRST slash separates the provider: upstream model ids legitimately
+ * contain slashes (`Qwen/Qwen-Image`), and a provider id never does.
+ */
+export function splitModelKey(key: string): { provider: string; model: string } | undefined {
+  const slash = key.indexOf('/')
+  if (slash <= 0 || slash === key.length - 1) return undefined
+  const provider = key.slice(0, slash)
+  const model = key.slice(slash + 1)
+  if (provider === '' || model === '') return undefined
+  return { provider, model }
+}
+
+/** Parse a JSON object text field into a plain record, or report why not. */
+export function parseJsonObject(text: string): { value?: Record<string, unknown>; error?: string } {
+  const trimmed = text.trim()
+  if (trimmed === '') return {}
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return { error: '不是合法的 JSON。' }
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { error: '必须是一个 JSON 对象。' }
+  return { value: parsed as Record<string, unknown> }
+}
+
+/** Parse a model entry's `extra` JSON text without throwing. */
+function parseExtra(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (value === null || value === undefined) return undefined
+  if (typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+  if (typeof value !== 'string' || value.trim() === '') return undefined
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>
+  } catch {
+    return undefined
+  }
+  return undefined
+}
+
+/** Fill one entry's capability defaults for its kind. */
+function normalizeKindFields(
+  entry: Partial<ProviderModelConfig> | Partial<ModelConfig>,
+  kind: MediaKind,
+): Pick<ModelSpec, 'sizes' | 'ratios' | 'modes' | 'seconds' | 'maxImages' | 'supportsVideoReference' | 'supportsAudioReference'> {
+  const defaults = capabilityDefaults(kind)
+  const sizes = uniqueStrings(entry.sizes)
+  const ratios = uniqueStrings(entry.ratios)
+  const modes = kind === 'video' ? uniqueStrings(entry.modes) : []
+  const seconds = kind === 'video' ? uniqueSeconds(entry.seconds) : []
+  const maxImages =
+    typeof entry.maxImages === 'number' && Number.isFinite(entry.maxImages)
+      ? Math.min(MAX_MODEL_IMAGES, Math.max(0, Math.floor(entry.maxImages)))
+      : defaults.maxImages
+  return {
+    sizes: sizes.length > 0 ? sizes : defaults.sizes,
+    ratios: ratios.length > 0 ? ratios : defaults.ratios,
+    modes: kind === 'video' ? (modes.length > 0 ? modes : defaults.modes) : [],
+    seconds: kind === 'video' ? (seconds.length > 0 ? seconds : defaults.seconds) : [],
+    maxImages,
+    supportsVideoReference: kind === 'video' ? (entry.supportsVideoReference ?? defaults.supportsVideoReference) : false,
+    supportsAudioReference: kind === 'video' ? (entry.supportsAudioReference ?? defaults.supportsAudioReference) : false,
+  }
+}
+
+/**
+ * Normalize one provider-scoped model entry.
+ *
+ * Never throws and never falls back to the shipped catalog: a provider with no
+ * usable models simply contributes none, and the caller decides whether to use
+ * the driver's defaults instead.
+ */
+export function normalizeProviderModelEntry(
+  entry: Partial<ProviderModelConfig> | null | undefined,
+  provider: { readonly id: string; readonly label?: string },
+): ModelSpec | undefined {
+  if (entry === null || typeof entry !== 'object') return undefined
+  const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+  const kind = entry.kind === 'video' ? 'video' : entry.kind === 'image' ? 'image' : undefined
+  if (id === '' || kind === undefined) return undefined
+  const label = typeof entry.label === 'string' && entry.label.trim() !== '' ? entry.label.trim() : id
+  const note = typeof entry.note === 'string' ? entry.note.trim() : ''
+  const extra = parseExtra(entry.extra)
+  return {
+    id,
+    kind,
+    providerId: provider.id,
+    ...(provider.label === undefined || provider.label === '' ? {} : { providerLabel: provider.label }),
+    key: modelKey(provider.id, id),
+    label,
+    note,
+    ...normalizeKindFields(entry, kind),
+    ...(extra === undefined ? {} : { extra }),
+  }
+}
+
+/**
+ * Normalize the model list of one provider.
+ *
+ * Falls back to the driver's `defaultModels` only when the user configured none:
+ * an explicitly emptied list must not silently resurrect defaults the user just
+ * deleted — except during the initial `emptyProviderConfig` wizard, where the
+ * defaults are written into the config itself.
+ */
+export function normalizeProviderModels(
+  entries: readonly (Partial<ProviderModelConfig> | Partial<ModelConfig>)[] | undefined,
+  provider: { readonly id: string; readonly label?: string },
+  fallback: readonly (Partial<ProviderModelConfig> | Partial<ModelConfig>)[] | undefined = undefined,
+): ModelSpec[] {
+  // Dedupe by kind + id, not id alone: Kling (and a few other vendors) reuse one
+  // upstream model name for both an image and a video endpoint, and dropping the
+  // video entry would silently remove half the provider's capability.
+  const seen = new Set<string>()
+  const models: ModelSpec[] = []
+  const take = (list: readonly (Partial<ProviderModelConfig> | Partial<ModelConfig>)[] | undefined): void => {
+    if (!Array.isArray(list)) return
+    for (const entry of list) {
+      const model = normalizeProviderModelEntry(entry as Partial<ProviderModelConfig>, provider)
+      if (model === undefined) continue
+      const identity = `${model.kind}:${model.id}`
+      if (seen.has(identity)) continue
+      seen.add(identity)
+      models.push(model)
+      if (models.length >= MAX_MODELS_PER_PROVIDER) return
+    }
+  }
+  take(entries)
+  if (models.length === 0) take(fallback)
+  // A qualified key must be unique: when one upstream id is used by several
+  // kinds, append `#<kind>` so tool enums and picker values stay unambiguous.
+  const counts = new Map<string, number>()
+  for (const model of models) counts.set(model.id, (counts.get(model.id) ?? 0) + 1)
+  return models.map((model) =>
+    (counts.get(model.id) ?? 0) > 1 ? { ...model, key: `${provider.id}/${model.id}#${model.kind}` } : model,
+  )
+}
+
+/**
+ * Parse one qualified model reference.
+ *
+ * `provider/model` normally, or `provider/model#kind` when the vendor reuses one
+ * model name across capabilities.
+ */
+export function parseModelRef(reference: string): { provider: string; model: string; kind?: MediaKind } | undefined {
+  const split = splitModelKey(reference)
+  if (split === undefined) return undefined
+  const hash = split.model.lastIndexOf('#')
+  if (hash <= 0) return { provider: split.provider, model: split.model }
+  const kind = split.model.slice(hash + 1)
+  if (kind !== 'image' && kind !== 'video') return { provider: split.provider, model: split.model }
+  return { provider: split.provider, model: split.model.slice(0, hash), kind }
+}
+
+/**
+ * Resolve the effective default model keys for both capabilities.
+ *
+ * An explicit key wins only while it still names an enabled provider's model of
+ * the right kind; otherwise the first enabled model of that kind. This is what
+ * makes deleting a provider (or disabling it) self-heal the default instead of
+ * leaving a dangling key in the picker.
+ */
+export function deriveDefaults(
+  models: readonly ModelSpec[],
+  providers: readonly { readonly id: string; readonly enabled: boolean }[],
+  preferred: { readonly image: string; readonly video: string },
+): { image: string; video: string } {
+  const enabled = new Set(providers.filter((provider) => provider.enabled).map((provider) => provider.id))
+  const pick = (kind: MediaKind, key: string): string => {
+    if (key !== '') {
+      const split = splitModelKey(key)
+      if (split !== undefined && enabled.has(split.provider)) {
+        const hit = models.find((model) => model.key === key && model.kind === kind)
+        if (hit?.key !== undefined) return hit.key
+      }
+    }
+    const first = models.find(
+      (model) => model.kind === kind && model.key !== undefined && (model.providerId === undefined || enabled.has(model.providerId)),
+    )
+    return first?.key ?? ''
+  }
+  return { image: pick('image', preferred.image), video: pick('video', preferred.video) }
 }

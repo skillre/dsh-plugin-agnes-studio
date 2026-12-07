@@ -1,10 +1,12 @@
 # @skillre/dsh-plugin-agnes-studio
 
-> Status: experimental · verified on DSH `0.2.2-rc.2` (2026-11-13)
+> Status: 0.9.0 · verified on DSH `0.2.2-rc.2` and `0.2.2-rc.5` (2026-12)
 
-Generate images and video with Agnes' free models, from two entry points:
+A general **media studio**: image/video providers, models, keys and parameters are configured in DSH
+Settings, or by an agent through conversation. Five built-in drivers (Agnes, Volcengine Ark,
+DashScope, OpenAI, Kling) plus legacy tool-name aliases. Two entry points:
 
-- **Sidebar panel**: click "Agnes Studio" in the DSH left sidebar. The composer sits on the left
+- **Sidebar panel**: click "Media Studio" in the DSH left sidebar. The composer sits on the left
   (prompt, model, resolution, aspect ratio) and the result gallery on the right; each pane scrolls on
   its own, and the generate button is pinned to the foot of the composer so it is always one click
   away. Small mutually-exclusive sets (resolution, video mode) render as a segmented control; larger
@@ -12,17 +14,22 @@ Generate images and video with Agnes' free models, from two entry points:
   result — or a click on the thumbnail — opens an in-panel viewer: scroll to zoom, drag to pan,
   double-click to zoom, Escape or a backdrop click to close, and arrow keys to step through the
   gallery. The panel never opens a popup or leaves the app.
-- **Session tools**: just say "draw a …" or "generate a … video". The model calls `agnes_image` /
-  `agnes_video`, and an image arrives in the conversation as a real DSH image block.
+- **Session tools**: say "draw a …" or "generate a … video". The model calls `media_image` /
+  `media_video`, and an image arrives in the conversation as a real DSH image block. The old
+  `media_image` / `media_video` names stay registered as deprecated aliases.
+- **Agent-configured providers**: `media_provider_list` / `media_provider_save` /
+  `media_provider_remove` / `media_provider_test`, plus the runtime skill `media-provider-setup`,
+  teach an agent what to ask, what to write and how to verify it.
 
 [中文](README.md)
 
 ## What it does
 
-| Capability | Models | Parameters |
+| Capability | Providers / models | Parameters |
 |---|---|---|
-| Text-to-image, image-to-image, multi-image composition | `agnes-image-2.5-flash` (default), `2.1-flash`, `2.0-flash` | Resolution tiers `1K`/`2K`/`3K`/`4K`, 8 aspect ratios, up to 8 reference images |
-| Text-to-video, keyframes, references | `agnes-video-2.5` (default), `agnes-video-2.5-flash` | 720P–2K (Flash is 720P only), 6 aspect ratios, 4–12 seconds, optional seed, first/last frame, image/audio/video references |
+| Text-to-image, image-to-image, multi-image composition | built-in `agnes` (3 image models), `ark` (Seedream 4.0), `dashscope` (Wan), `openai` (gpt-image), `kling` | Declared per model: sizes, ratios, max reference images; each driver maps them to its vendor's fields |
+| Text-to-video, image-to-video, keyframes, references | `agnes` (2 video models), `ark` (Seedance), `dashscope` (Wan video), `openai` (Sora), `kling` | Declared per model: modes, sizes, ratios, durations, seed, first/last frame and references |
+| Agent-configured providers | every driver | id, baseUrl, models, credential references, default models; an API key can be stored write-only |
 
 Parameters are not free-form: the panel's options come from the model capability table, and the Host
 validates against the same table before sending. Pick `agnes-video-2.5-flash` and the resolution list
@@ -71,41 +78,43 @@ so a finished video card offers download and delete only. A failed video can sti
 the npm package name (e.g. `@skillre/dsh-plugin-agnes-studio@0.1.0`); before publication an absolute
 path to a built `.tgz` works if the target client accepts that source.
 
-After installing, the sidebar entry appears. The **model catalog** is configured in
-**Settings → Agnes Studio** (the plugin's own page); advanced options (`enableTools`, timeouts,
+After installing, the sidebar entry appears. Configure **providers and models** in
+**Settings → Media Studio** (the plugin's own page); advanced options (`enableTools`, timeouts,
 retries) remain editable through the plugin row's `config`.
 
-### Configure the API key
+### Configure providers and API keys
 
-The plugin **never writes the key into its configuration**. It resolves the key per operation, so a
-rotated key takes effect without a restart:
+The plugin **never writes a key into its configuration**. Each provider stores only a **credential
+reference name** (e.g. `ARK_API_KEY`); the value is resolved per operation, so a rotated key takes
+effect without a restart:
 
-1. the DSH credentials record named `AGNES_API_KEY` (recommended);
-2. the environment variable `AGNES_API_KEY`;
-3. neither → the panel says "No API key configured yet" and disables generation, and the session
-   tools return `not-configured`.
+1. the DSH credentials record for that reference (the Settings page's "Save key" writes here);
+2. the same-name environment variable (good for CI and for keeping a key out of a conversation);
+3. neither → the provider shows "No key", generation is refused and the error names the missing key.
 
-Create a free key at <https://platform.agnes-ai.com> (no card required). The key is used on the Host
-only: it is never sent to the browser and never written into a generation record.
+The key is used on the Host only: it is never sent to the browser, never written into a generation
+record, and never returned by a tool. Settings and tools only report `configured / source / masked`.
 
-### Configure the model catalog (DSH Settings)
+### Configure providers and models (DSH Settings)
 
-The model list is no longer hard-coded. Open **Settings → Agnes Studio** (the plugin's own settings
-page, not the JSON config of its plugin row) and add, edit or remove models. Each entry declares:
+Open **Settings → Media Studio** and you can:
 
-| Field | Meaning |
-|---|---|
-| Model ID | The `model` value sent to the Agnes API; must match upstream |
-| Kind | `image` or `video` |
-| Label / note | Text shown in the panel's model picker and under the form |
-| Sizes / ratios | Comma separated, e.g. `1K, 2K` / `1:1, 16:9` |
-| Modes / durations | Video only, e.g. `text, keyframe` / `4, 5, 6, 8` |
-| Max reference images | How many reference images one request may carry |
-| Reference video / audio | Video only: whether the model accepts that reference kind |
+- add/edit/disable/delete providers: driver (`agnes` / `ark` / `dashscope` / `openai` / `kling`),
+  baseUrl, timeout, auth overrides, static headers, driver params;
+- declare each provider's models: ID, kind, label, sizes, ratios, modes, durations, max references,
+  extra request fields (JSON);
+- set the default image/video model (qualified `provider/model` keys);
+- **Test** locally (config + key state) or **Live test** against the real endpoint.
 
 Saving takes effect **immediately without restarting the plugin**: running generations keep running,
-and the panel picker plus the `agnes_image` / `agnes_video` tools both switch to the new catalog.
-An empty list (or Reset) uses the five built-in models. A read-only profile is reported in the page.
+and the panel picker plus the `media_image` / `media_video` tools switch to the new providers and
+models. An empty list (or Reset) synthesizes the built-in Agnes configuration. A read-only profile is
+reported in the page.
+
+**Letting an agent configure it**: say "connect Volcengine Ark, key in ARK_API_KEY, use Seedream 4.0
+for images". The agent calls `media_provider_list` → `media_provider_save` → `media_provider_test`
+and reports the result. Prefer an environment variable over pasting a key into chat; the tool warns
+that a pasted key lands in the conversation record.
 
 ## Configuration
 
@@ -117,8 +126,11 @@ All keys are optional and override the row's `config`:
 | `credentialRef` | `AGNES_API_KEY` | Credential record name |
 | `apiKeyEnv` | `AGNES_API_KEY` | Environment fallback when the credential is empty |
 | `dataDir` | `''` → `$DSH_HOME/agnes-studio` | Generation index and media directory (owned by this plugin) |
-| `enableTools` | `true` | Register the `agnes_image` / `agnes_video` tools |
-| `models` | `[]` → the five built-in models | Model catalog (**prefer Settings → Agnes Studio**); an empty array means the built-in catalog |
+| `enableTools` | `true` | Register `media_image` / `media_video` (plus legacy aliases) and the `media_provider_*` tools |
+| `providers` | `[]` | Multi-provider configuration (edit in Settings → Media Studio). Empty synthesizes the built-in Agnes provider from the legacy fields |
+| `defaultImageModel` / `defaultVideoModel` | `''` | Qualified `provider/model` key; empty means the first available model |
+| `models` | `[]` | **Legacy** single-vendor catalog; only read when `providers` is empty |
+| `models` | `[]` → the five built-in models | Model catalog (**prefer Settings → Media Studio**); an empty array means the built-in catalog |
 | `historyLimit` | `200` | How many generations to keep; oldest are evicted with their files |
 | `imageTimeoutMs` | `360000` | Image timeout (upstream recommends 60–360 s) |
 | `videoTimeoutMs` | `900000` | Whole video task timeout, including queue wait |
@@ -193,10 +205,9 @@ the command above if you no longer want the files.
   new record. Neither action reuses the original record id: the original stays, the new record carries
   `derivedFrom` and the "From …" marker. If the source record is deleted before submitting, the Host
   refuses immediately with an explanation instead of leaving an unexplained failed card.
-- **Prompt optimization.** The "Improve prompt" button in the prompt box calls Agnes' text model
-  (`agnes-3.0-flash`) to make the draft more specific, with different advice for stills (composition,
-  light, lens) and video (motion, camera movement, pacing), preserving your language and subject.
-  The rewrite is reversible with "Undo"; editing the text accepts it.
+- **Prompt optimization.** The "Improve prompt" button calls the selected provider's text model when
+  its driver implements one (the built-in `agnes` driver does, via `agnes-3.0-flash`). Other drivers
+  hide the button. The rewrite is reversible with "Undo"; editing the text accepts it.
 - **Cancel.** A running job can be cancelled from the panel and leaves no failure record behind.
 
 ## Known limitations
@@ -205,17 +216,14 @@ the command above if you no longer want the files.
   API answers HTTP 503 `video_queue_full`; the panel says in as many words that this is an upstream
   concurrency limit rather than a problem with the request, and marks it retryable. Measured: this
   state can persist for several minutes — it is upstream queueing, not a plugin fault.
-- References must be **publicly reachable** HTTPS URLs or `data:` URIs. localhost, private networks
-  and plain HTTP are refused before the request is sent — upstream fetches the media itself, so such
-  an address would only fail late.
-- When the account balance cannot cover a task, upstream returns 403 `insufficient_user_quota`; the
-  plugin reports it as an exhausted balance and says the key itself is valid, rather than blaming the
-  key. The paid `agnes-video-2.5` consumes quota; `agnes-video-2.5-flash` is free but shares a queue.
-- **A finished video cannot be continued**: upstream only offers text-to-video, keyframes and reference
-  material — no editing, extension or remix of an existing video. The only "reference video" input
-  needs a publicly reachable URL and only the paid `agnes-video-2.5` accepts it, while this plugin
-  stores results locally behind the same-origin route and has no channel to make them public. A
-  finished video therefore offers download and delete; a failed video can still be edited and retried.
+- References must be **publicly reachable** HTTPS URLs or `data:` URIs by default; localhost,
+  private networks and plain HTTP are accepted only after a provider explicitly enables
+  "allow private addresses" (for a local inference server).
+- Exhausted balance/quota is mapped to a quota error that says the key itself may still be valid. Each
+  vendor has its own free tier and billing, so its console is authoritative.
+- **A finished video cannot be continued** in this release: video extension/remix is not implemented
+  (vendors differ and most charge for it). A finished video offers download and delete; a failed video
+  can still be edited and retried. Images can be continued.
 - "Continue editing" inlines the stored picture as a `data:` URI reference, so the source never needs
   a public URL; the cost is a request body that grows with the source resolution (about 2 MiB at 1K,
   20 MiB+ at 4K). Upstream may reject an oversized request, which surfaces as an ordinary failure
@@ -231,12 +239,14 @@ the command above if you no longer want the files.
   instances pointed at the same directory can still overwrite each other.
 - Images enter the conversation as DSH attachments; a video returns a same-origin URL and the
   conversation names where to open it, rather than rendering a video block.
-- Agnes' free quota, model list and parameter ceilings change upstream. This plugin implements the
-  contract verified on 2026-11-11; new upstream capabilities need a plugin update.
+- Vendor model lists, parameter ceilings and pricing change upstream. The built-in drivers implement
+  the 2026-12 documented/verified contract; entries marked UNVERIFIED in the plan need the vendor's
+  docs before being relied on. A new vendor or protocol needs a new driver (or the 0.10 generic HTTP
+  driver).
 
 ## Verification
 
-- 206 offline tests: parameter validation, response parsing, error mapping, storage concurrency and
+- 329 offline tests (16 files): parameter validation, response parsing, error mapping, storage concurrency and
   eviction, route fencing, media-path shape, schema conformance, tool argument mapping, panel rendering
   (including a retry turning its own card into the progress card with no placeholder added; a finished
   image filling the composer and submitting as a symbolic reference; a failed record restored for

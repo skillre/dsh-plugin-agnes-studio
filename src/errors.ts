@@ -12,8 +12,14 @@ export type StudioErrorCode =
   | 'not-configured'
   | 'bad-request'
   | 'invalid-model'
+  | 'model-not-found'
+  | 'provider-not-found'
+  | 'provider-disabled'
+  | 'driver-unknown'
+  | 'key-missing'
   | 'invalid-parameter'
   | 'invalid-reference'
+  | 'content-filtered'
   | 'unauthorized'
   | 'rate-limited'
   | 'queue-full'
@@ -45,6 +51,25 @@ export function notConfigured(): StudioError {
   return new StudioError(
     'not-configured',
     '还没有配置 Agnes API Key。请在 DSH 凭据中设置 AGNES_API_KEY，或设置同名环境变量后重试。',
+  )
+}
+
+/** A provider named by the request (or the default one) cannot produce this. */
+export function providerGone(id: string): StudioError {
+  return new StudioError('provider-not-found', `找不到供应商 ${id}；它可能已被删除。请到设置里检查。`, { providerId: id })
+}
+
+/** A provider exists but is switched off. */
+export function providerDisabled(label: string): StudioError {
+  return new StudioError('provider-disabled', `供应商「${label}」已停用；请在设置里启用或换一个模型。`)
+}
+
+/** The provider's credential reference is not resolved. */
+export function keyMissing(label: string, envName: string): StudioError {
+  return new StudioError(
+    'key-missing',
+    `供应商「${label}」还没有可用的 API Key。请在 DSH 凭据中设置 ${envName}，或设置同名环境变量后重试。`,
+    { envName },
   )
 }
 

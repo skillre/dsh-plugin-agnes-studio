@@ -1,25 +1,20 @@
 /**
- * The Agnes Studio settings page: the model catalog editor.
+ * Media Studio's DSH Settings page: providers, their models, API-key references
+ * and the default model for each capability.
  *
- * This is the ONE configuration surface for the models the plugin offers to the
- * panel and to the `agnes_image` / `agnes_video` tools. It lives in DSH Settings
- * rather than in the studio page so configuration is not mixed with creation,
- * and it talks to the Host through the plugin's own Connection route: the Host is
- * the only half that can validate a candidate against the Config schema and
- * persist it into the active profile.
+ * This is the ONE configuration surface. It lives in DSH Settings rather than in
+ * the studio page so configuration is not mixed with creation, and it talks to
+ * the Host through the plugin's own Connection route: the Host is the only half
+ * that can validate against the Config schema, write the profile, reach the DSH
+ * credentials store and probe an endpoint.
  *
- * Saving is LIVE. The Host's `models` config field is volatile, so DSH commits
- * the new catalog into the running plugin without a restart: in-flight
- * generations keep running and the tools are re-registered with the new model
- * ids. The page therefore promises "takes effect immediately", which is true.
+ * Saving is LIVE. The provider fields are volatile, so DSH commits them into the
+ * running plugin without a restart: in-flight generations keep running and the
+ * tools are re-registered with the new model ids.
  *
- * Drafting rules:
- * - every field is held as the TEXT the user typed (comma lists, numeric text),
- *   so typing a separator never re-serializes the field under the cursor;
- * - conversion to the wire shape happens once, on Save, with a client-side
- *   check that produces one readable error list instead of a failed round-trip;
- * - the Host remains the authority: it validates the semantic catalog again and
- *   returns its exact message when something is wrong.
+ * Keys are special: they are NOT part of the saved draft. The page writes one key
+ * at a time through the Host, which stores it in the DSH credentials service and
+ * answers only with a masked "configured" state. The input is never echoed back.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -28,14 +23,29 @@ import { ActionError } from './api.js'
 import type { ClientLocaleLike } from './contracts.js'
 import type { Translate } from './text.js'
 import { StudioStyles } from './styles.js'
-import { BUILTIN_MODELS, type MediaKind, type ModelConfig, type ModelsConfig, type ModelSpec } from '../types.js'
+import {
+  DEFAULT_PROVIDER_ID,
+  PROVIDER_AUTH_KINDS,
+  PROVIDER_ID_PATTERN,
+  emptyProviderConfig,
+  modelKey,
+  parseJsonObject,
+  type DriverInfo,
+  type ProviderAuthKind,
+  type ProviderConfig,
+  type ProviderKeyStatus,
+  type ProviderModelConfig,
+  type ProviderTestResult,
+  type ProviderView,
+  type ProvidersConfig,
+} from '../types.js'
 
 /** Props the settings section receives; the page owns its own data. */
 export interface AgnesSettingsPageProps {
-  api: ClientApi
-  t: Translate
+  readonly api: ClientApi
+  readonly t: Translate
   /** Optional so tests can render the page without the locale service. */
-  locale?: ClientLocaleLike
+  readonly locale?: ClientLocaleLike
 }
 
 /** Re-render when the GUI language changes, so the page follows it live. */
@@ -49,12 +59,11 @@ function useLocaleRevision(locale: ClientLocaleLike | undefined): void {
   }, [locale])
 }
 
-/** One editable row, with list fields kept as raw text. */
+/** One editable model row. List fields are raw text so typing never re-serializes. */
 interface ModelDraft {
-  /** Stable React key; never derived from the id being edited. */
-  key: string
+  readonly key: string
   id: string
-  kind: MediaKind
+  kind: 'image' | 'video'
   label: string
   note: string
   sizes: string
@@ -64,56 +73,39 @@ interface ModelDraft {
   maxImages: string
   supportsVideoReference: boolean
   supportsAudioReference: boolean
+  extra: string
+}
+
+/** One editable provider row. `keyInput` is transient and never saved. */
+interface ProviderDraft {
+  readonly key: string
+  id: string
+  label: string
+  driver: string
+  baseUrl: string
+  enabled: boolean
+  apiKeyEnv: string
+  secretKeyEnv: string
+  authType: ProviderAuthKind
+  headerName: string
+  headerPrefix: string
+  queryParam: string
+  allowPrivate: boolean
+  headers: string
+  params: string
+  timeoutMs: string
+  models: ModelDraft[]
+  keyInput: string
+  secretKeyInput: string
 }
 
 let draftSeq = 0
 function nextKey(): string {
   draftSeq += 1
-  return `d${String(draftSeq)}`
+  return `p${String(draftSeq)}`
 }
 
-/** Convert one stored spec into an editable draft. */
-function draftFromSpec(spec: ModelSpec): ModelDraft {
-  return {
-    key: nextKey(),
-    id: spec.id,
-    kind: spec.kind,
-    label: spec.label,
-    note: spec.note,
-    sizes: spec.sizes.join(', '),
-    ratios: spec.ratios.join(', '),
-    modes: spec.modes.join(', '),
-    seconds: spec.seconds.join(', '),
-    maxImages: String(spec.maxImages),
-    supportsVideoReference: spec.supportsVideoReference,
-    supportsAudioReference: spec.supportsAudioReference,
-  }
-}
-
-/** A fresh row for one capability, pre-filled with the shipped defaults. */
-function newDraft(kind: MediaKind): ModelDraft {
-  const shipped = BUILTIN_MODELS.find((model) => model.kind === kind)
-  return draftFromSpec({
-    ...(shipped ?? {
-      id: kind === 'image' ? 'my-image-model' : 'my-video-model',
-      kind,
-      label: '',
-      note: '',
-      sizes: [],
-      ratios: [],
-      modes: [],
-      seconds: [],
-      maxImages: 8,
-      supportsVideoReference: false,
-      supportsAudioReference: false,
-    }),
-    id: '',
-    label: '',
-    note: '',
-  })
-}
-
-/** Split a comma/space/newline separated list, dropping blanks. */
+/** Split a comma/newline separated list, dropping blanks. */
 function splitList(text: string): string[] {
   return text
     .split(/[,，\n]+/)
@@ -128,12 +120,8 @@ function splitSeconds(text: string): number[] {
     .filter((value) => Number.isInteger(value) && value >= 1 && value <= 60)
 }
 
-/** Draft → wire model. Assumes {@link validateDrafts} passed. */
-function modelFromDraft(draft: ModelDraft): ModelConfig {
-  // An emptied number field means "keep the default", not "zero references":
-  // zero would silently forbid every reference image on a model the user did
-  // not intend to restrict.
-  const maxImages = draft.maxImages.trim() === '' ? 8 : Number(draft.maxImages)
+/** Draft → wire model. */
+function modelFromDraft(draft: ModelDraft): ProviderModelConfig {
   return {
     id: draft.id.trim(),
     kind: draft.kind,
@@ -143,27 +131,122 @@ function modelFromDraft(draft: ModelDraft): ModelConfig {
     ratios: splitList(draft.ratios),
     modes: draft.kind === 'video' ? splitList(draft.modes) : [],
     seconds: draft.kind === 'video' ? splitSeconds(draft.seconds) : [],
-    maxImages: Number.isInteger(maxImages) ? Math.min(12, Math.max(0, maxImages)) : 8,
+    maxImages: draft.maxImages.trim() === '' ? 8 : Math.min(12, Math.max(0, Number(draft.maxImages) || 0)),
     supportsVideoReference: draft.kind === 'video' && draft.supportsVideoReference,
     supportsAudioReference: draft.kind === 'video' && draft.supportsAudioReference,
+    extra: draft.extra.trim(),
+  }
+}
+
+/** Draft → wire provider (models included; secrets never included). */
+function providerFromDraft(draft: ProviderDraft): ProviderConfig {
+  return {
+    id: draft.id.trim().toLowerCase(),
+    label: draft.label.trim(),
+    driver: draft.driver,
+    baseUrl: draft.baseUrl.trim(),
+    enabled: draft.enabled,
+    apiKeyEnv: draft.apiKeyEnv.trim(),
+    secretKeyEnv: draft.secretKeyEnv.trim(),
+    authType: draft.authType,
+    headerName: draft.headerName.trim(),
+    headerPrefix: draft.headerPrefix,
+    queryParam: draft.queryParam.trim(),
+    allowPrivate: draft.allowPrivate,
+    headers: draft.headers.trim(),
+    params: draft.params.trim(),
+    timeoutMs: Number(draft.timeoutMs) >= 0 ? Math.floor(Number(draft.timeoutMs)) : 0,
+    models: draft.models.map(modelFromDraft),
+  }
+}
+
+/** Wire model → draft. */
+function draftFromModel(model: ProviderModelConfig): ModelDraft {
+  return {
+    key: nextKey(),
+    id: model.id,
+    kind: model.kind,
+    label: model.label,
+    note: model.note,
+    sizes: model.sizes.join(', '),
+    ratios: model.ratios.join(', '),
+    modes: model.modes.join(', '),
+    seconds: model.seconds.join(', '),
+    maxImages: String(model.maxImages),
+    supportsVideoReference: model.supportsVideoReference,
+    supportsAudioReference: model.supportsAudioReference,
+    extra: model.extra,
+  }
+}
+
+/** View → draft. */
+function draftFromView(view: ProviderView): ProviderDraft {
+  const config = view.config
+  return {
+    key: nextKey(),
+    id: config.id,
+    label: config.label,
+    driver: config.driver,
+    baseUrl: config.baseUrl,
+    enabled: config.enabled,
+    apiKeyEnv: config.apiKeyEnv,
+    secretKeyEnv: config.secretKeyEnv,
+    authType: config.authType,
+    headerName: config.headerName,
+    headerPrefix: config.headerPrefix,
+    queryParam: config.queryParam,
+    allowPrivate: config.allowPrivate,
+    headers: config.headers,
+    params: config.params,
+    timeoutMs: String(config.timeoutMs),
+    models: config.models.map(draftFromModel),
+    keyInput: '',
+    secretKeyInput: '',
+  }
+}
+
+/** A fresh model row. */
+function newModelDraft(kind: 'image' | 'video'): ModelDraft {
+  return {
+    key: nextKey(),
+    id: '',
+    kind,
+    label: '',
+    note: '',
+    sizes: kind === 'image' ? '1K, 2K' : '720P',
+    ratios: kind === 'image' ? '1:1, 16:9' : '16:9',
+    modes: kind === 'video' ? 'text' : '',
+    seconds: kind === 'video' ? '5, 10' : '',
+    maxImages: kind === 'image' ? '4' : '1',
+    supportsVideoReference: false,
+    supportsAudioReference: false,
+    extra: '',
   }
 }
 
 /** Client-side validation; the Host validates again and is authoritative. */
-function validateDrafts(drafts: readonly ModelDraft[], t: Translate): string[] {
+function validateDrafts(drafts: readonly ProviderDraft[], drivers: readonly DriverInfo[], t: Translate): string[] {
   const errors: string[] = []
-  const seen = new Set<string>()
+  const ids = new Set<string>()
   for (const [index, draft] of drafts.entries()) {
-    const id = draft.id.trim()
-    const row = id === '' ? t('settings.row', { index: index + 1 }) : id
-    if (id === '') errors.push(t('settings.error.id', { row }))
-    else if (seen.has(id)) errors.push(t('settings.error.duplicate', { id }))
-    else seen.add(id)
-    if (splitList(draft.sizes).length === 0) errors.push(t('settings.error.sizes', { row }))
-    if (splitList(draft.ratios).length === 0) errors.push(t('settings.error.ratios', { row }))
-    if (draft.kind === 'video') {
-      if (splitList(draft.modes).length === 0) errors.push(t('settings.error.modes', { row }))
-      if (splitSeconds(draft.seconds).length === 0) errors.push(t('settings.error.seconds', { row }))
+    const row = draft.id.trim() === '' ? t('settings.provider.row', { index: index + 1 }) : draft.id
+    if (!PROVIDER_ID_PATTERN.test(draft.id.trim())) errors.push(t('settings.provider.error.id', { row }))
+    else if (ids.has(draft.id.trim())) errors.push(t('settings.provider.error.duplicate', { id: draft.id.trim() }))
+    else ids.add(draft.id.trim())
+    if (drivers.every((driver) => driver.id !== draft.driver)) errors.push(t('settings.provider.error.driver', { row }))
+    for (const [field, label] of [['headers', 'headers'], ['params', 'params']] as const) {
+      if (draft[field].trim() !== '' && parseJsonObject(draft[field]).error !== undefined) {
+        errors.push(t('settings.provider.error.json', { row, field: label }))
+      }
+    }
+    const modelIds = new Set<string>()
+    for (const model of draft.models) {
+      if (model.id.trim() === '') errors.push(t('settings.provider.error.modelId', { row }))
+      else if (modelIds.has(model.id.trim())) errors.push(t('settings.provider.error.modelDuplicate', { row, id: model.id.trim() }))
+      else modelIds.add(model.id.trim())
+      if (model.extra.trim() !== '' && parseJsonObject(model.extra).error !== undefined) {
+        errors.push(t('settings.provider.error.json', { row: `${model.id || '?'} extra`, field: 'extra' }))
+      }
     }
   }
   return errors
@@ -176,13 +259,20 @@ function failureMessage(t: Translate, cause: unknown): string {
   return t('settings.failed')
 }
 
-/** Confirm a destructive reset without assuming `window.confirm` exists. */
-function confirmReset(t: Translate): boolean {
+/** Confirm a destructive action without assuming `window.confirm` exists. */
+function confirmAction(message: string): boolean {
   try {
-    return globalThis.confirm(t('settings.confirmReset'))
+    return globalThis.confirm(message)
   } catch {
     return false
   }
+}
+
+/** The key badge one provider card shows. */
+function keyBadge(t: Translate, status: ProviderKeyStatus | undefined): { text: string; ok: boolean } {
+  if (status === undefined) return { text: t('settings.key.unknown'), ok: false }
+  if (!status.configured) return { text: t('settings.key.missing'), ok: false }
+  return { text: status.source === undefined ? t('settings.key.configured') : t('settings.key.configuredSource', { source: status.source }), ok: true }
 }
 
 /** The icon DSH shows beside the settings section, matching the studio brand. */
@@ -202,162 +292,83 @@ export function SettingsIcon({ size = 16, active = false }: { readonly size?: nu
   )
 }
 
-/** One editable model card. */
-function ModelCard(props: {
+/** One editable model row inside a provider card. */
+function ModelRow(props: {
   readonly draft: ModelDraft
   readonly t: Translate
   readonly disabled: boolean
-  readonly onChange: (key: string, patch: Partial<ModelDraft>) => void
-  readonly onRemove: (key: string) => void
+  readonly onChange: (patch: Partial<ModelDraft>) => void
+  readonly onRemove: () => void
 }): JSX.Element {
   const { draft, t, disabled, onChange, onRemove } = props
-  const patch = (changes: Partial<ModelDraft>): void => onChange(draft.key, changes)
   return (
-    <article className="agnesSet__card">
-      <div className="agnesSet__cardHead">
+    <div className="agnesSet__model">
+      <div className="agnesSet__modelHead">
         <span className={`agnesSet__kind agnesSet__kind--${draft.kind}`}>{draft.kind === 'image' ? t('settings.kind.image') : t('settings.kind.video')}</span>
-        <label className="agnesSet__field agnesSet__field--grow">
-          <span className="agnesSet__label">{t('settings.field.id')}</span>
-          <input
-            className="agnesSet__input"
-            value={draft.id}
-            disabled={disabled}
-            spellCheck={false}
-            placeholder={draft.kind === 'image' ? 'agnes-image-2.5-flash' : 'agnes-video-2.5'}
-            onChange={(event) => patch({ id: event.target.value })}
-          />
-        </label>
-        <button
-          type="button"
-          className="agnesSet__remove"
-          disabled={disabled}
-          aria-label={t('settings.remove')}
-          title={t('settings.remove')}
-          onClick={() => onRemove(draft.key)}
-        >
+        <input className="agnesSet__input agnesSet__input--id" value={draft.id} disabled={disabled} spellCheck={false} placeholder="model-id" onChange={(event) => onChange({ id: event.target.value })} />
+        <input className="agnesSet__input" value={draft.label} disabled={disabled} placeholder={t('settings.field.label')} onChange={(event) => onChange({ label: event.target.value })} />
+        <button type="button" className="agnesSet__remove" disabled={disabled} aria-label={t('settings.remove')} title={t('settings.remove')} onClick={onRemove}>
           ×
         </button>
       </div>
-
-      <div className="agnesSet__grid">
-        <label className="agnesSet__field">
-          <span className="agnesSet__label">{t('settings.field.label')}</span>
-          <input
-            className="agnesSet__input"
-            value={draft.label}
-            disabled={disabled}
-            placeholder={draft.id}
-            onChange={(event) => patch({ label: event.target.value })}
-          />
-        </label>
-        <label className="agnesSet__field">
-          <span className="agnesSet__label">{t('settings.field.maxImages')}</span>
-          <input
-            className="agnesSet__input"
-            type="number"
-            min={0}
-            max={12}
-            value={draft.maxImages}
-            disabled={disabled}
-            onChange={(event) => patch({ maxImages: event.target.value })}
-          />
-        </label>
-      </div>
-
-      <label className="agnesSet__field">
-        <span className="agnesSet__label">{t('settings.field.note')}</span>
-        <input
-          className="agnesSet__input"
-          value={draft.note}
-          disabled={disabled}
-          onChange={(event) => patch({ note: event.target.value })}
-        />
-      </label>
-
-      <div className="agnesSet__grid">
+      <div className="agnesSet__grid agnesSet__grid--three">
         <label className="agnesSet__field">
           <span className="agnesSet__label">{t('settings.field.sizes')}</span>
-          <input
-            className="agnesSet__input"
-            value={draft.sizes}
-            disabled={disabled}
-            placeholder="1K, 2K, 4K"
-            onChange={(event) => patch({ sizes: event.target.value })}
-          />
+          <input className="agnesSet__input" value={draft.sizes} disabled={disabled} onChange={(event) => onChange({ sizes: event.target.value })} />
         </label>
         <label className="agnesSet__field">
           <span className="agnesSet__label">{t('settings.field.ratios')}</span>
-          <input
-            className="agnesSet__input"
-            value={draft.ratios}
-            disabled={disabled}
-            placeholder="1:1, 16:9, 9:16"
-            onChange={(event) => patch({ ratios: event.target.value })}
-          />
+          <input className="agnesSet__input" value={draft.ratios} disabled={disabled} onChange={(event) => onChange({ ratios: event.target.value })} />
+        </label>
+        <label className="agnesSet__field">
+          <span className="agnesSet__label">{t('settings.field.maxImages')}</span>
+          <input className="agnesSet__input" type="number" min={0} max={12} value={draft.maxImages} disabled={disabled} onChange={(event) => onChange({ maxImages: event.target.value })} />
         </label>
       </div>
-
       {draft.kind === 'video' ? (
-        <>
-          <div className="agnesSet__grid">
-            <label className="agnesSet__field">
-              <span className="agnesSet__label">{t('settings.field.modes')}</span>
-              <input
-                className="agnesSet__input"
-                value={draft.modes}
-                disabled={disabled}
-                placeholder="text, keyframe, reference"
-                onChange={(event) => patch({ modes: event.target.value })}
-              />
-            </label>
-            <label className="agnesSet__field">
-              <span className="agnesSet__label">{t('settings.field.seconds')}</span>
-              <input
-                className="agnesSet__input"
-                value={draft.seconds}
-                disabled={disabled}
-                placeholder="4, 5, 6, 8"
-                onChange={(event) => patch({ seconds: event.target.value })}
-              />
-            </label>
-          </div>
+        <div className="agnesSet__grid agnesSet__grid--three">
+          <label className="agnesSet__field">
+            <span className="agnesSet__label">{t('settings.field.modes')}</span>
+            <input className="agnesSet__input" value={draft.modes} disabled={disabled} placeholder="text, image, keyframe" onChange={(event) => onChange({ modes: event.target.value })} />
+          </label>
+          <label className="agnesSet__field">
+            <span className="agnesSet__label">{t('settings.field.seconds')}</span>
+            <input className="agnesSet__input" value={draft.seconds} disabled={disabled} placeholder="5, 10" onChange={(event) => onChange({ seconds: event.target.value })} />
+          </label>
           <div className="agnesSet__toggles">
             <label className="agnesSet__check">
-              <input
-                type="checkbox"
-                checked={draft.supportsVideoReference}
-                disabled={disabled}
-                onChange={(event) => patch({ supportsVideoReference: event.target.checked })}
-              />
+              <input type="checkbox" checked={draft.supportsVideoReference} disabled={disabled} onChange={(event) => onChange({ supportsVideoReference: event.target.checked })} />
               {t('settings.field.videoRef')}
             </label>
             <label className="agnesSet__check">
-              <input
-                type="checkbox"
-                checked={draft.supportsAudioReference}
-                disabled={disabled}
-                onChange={(event) => patch({ supportsAudioReference: event.target.checked })}
-              />
+              <input type="checkbox" checked={draft.supportsAudioReference} disabled={disabled} onChange={(event) => onChange({ supportsAudioReference: event.target.checked })} />
               {t('settings.field.audioRef')}
             </label>
           </div>
-        </>
-      ) : (
-        <span className="agnesSet__hint">{t('settings.imageNoRefs')}</span>
-      )}
-    </article>
+        </div>
+      ) : null}
+      <label className="agnesSet__field">
+        <span className="agnesSet__label">{t('settings.field.extra')}</span>
+        <input className="agnesSet__input" value={draft.extra} disabled={disabled} spellCheck={false} placeholder='{"quality":"high","watermark":false}' onChange={(event) => onChange({ extra: event.target.value })} />
+      </label>
+    </div>
   )
 }
 
 /** The settings section page. */
 export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): JSX.Element {
   useLocaleRevision(locale)
-  const [config, setConfig] = useState<ModelsConfig | null>(null)
-  const [drafts, setDrafts] = useState<ModelDraft[] | null>(null)
+  const [config, setConfig] = useState<ProvidersConfig | null>(null)
+  const [drafts, setDrafts] = useState<ProviderDraft[] | null>(null)
+  const [defaultImage, setDefaultImage] = useState('')
+  const [defaultVideo, setDefaultVideo] = useState('')
   const [loadError, setLoadError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [testing, setTesting] = useState<string | null>(null)
+  const [addDriver, setAddDriver] = useState('')
+  const [testResult, setTestResult] = useState<{ id: string; result: ProviderTestResult } | null>(null)
   const mounted = useRef(true)
 
   useEffect(() => {
@@ -367,15 +378,18 @@ export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): J
     }
   }, [])
 
-  const adopt = useCallback((next: ModelsConfig): void => {
+  const adopt = useCallback((next: ProvidersConfig): void => {
     setConfig(next)
-    setDrafts(next.models.map(draftFromSpec))
+    setDrafts(next.providers.map(draftFromView))
+    setDefaultImage(next.defaults.image)
+    setDefaultVideo(next.defaults.video)
+    setAddDriver((current) => (current !== '' ? current : (next.drivers[0]?.id ?? '')))
   }, [])
 
   useEffect(() => {
     const controller = new AbortController()
     api
-      .models(controller.signal)
+      .providers(controller.signal)
       .then((next) => {
         if (mounted.current) adopt(next)
       })
@@ -385,24 +399,64 @@ export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): J
     return () => controller.abort()
   }, [api, adopt, t])
 
-  const patch = useCallback((key: string, changes: Partial<ModelDraft>): void => {
+  const patchProvider = useCallback((key: string, patch: Partial<ProviderDraft>): void => {
     setNotice(null)
-    setDrafts((current) => current?.map((draft) => (draft.key === key ? { ...draft, ...changes } : draft)) ?? current)
+    setDrafts((current) => current?.map((draft) => (draft.key === key ? { ...draft, ...patch } : draft)) ?? current)
   }, [])
 
-  const remove = useCallback((key: string): void => {
+  const removeProvider = useCallback(
+    (key: string): void => {
+      if (!confirmAction(t('settings.provider.confirmRemove'))) return
+      setNotice(null)
+      setDrafts((current) => current?.filter((draft) => draft.key !== key) ?? current)
+    },
+    [t],
+  )
+
+  const patchModel = useCallback((providerKey: string, modelKeyValue: string, patch: Partial<ModelDraft>): void => {
     setNotice(null)
-    setDrafts((current) => current?.filter((draft) => draft.key !== key) ?? current)
+    setDrafts((current) =>
+      current?.map((draft) =>
+        draft.key === providerKey
+          ? { ...draft, models: draft.models.map((model) => (model.key === modelKeyValue ? { ...model, ...patch } : model)) }
+          : draft,
+      ) ?? current,
+    )
   }, [])
 
-  const add = useCallback((kind: MediaKind): void => {
+  const addModel = useCallback((providerKey: string, kind: 'image' | 'video'): void => {
     setNotice(null)
-    setDrafts((current) => [...(current ?? []), newDraft(kind)])
+    setDrafts((current) =>
+      current?.map((draft) => (draft.key === providerKey ? { ...draft, models: [...draft.models, newModelDraft(kind)] } : draft)) ?? current,
+    )
   }, [])
+
+  const removeModel = useCallback((providerKey: string, modelKeyValue: string): void => {
+    setNotice(null)
+    setDrafts((current) =>
+      current?.map((draft) => (draft.key === providerKey ? { ...draft, models: draft.models.filter((model) => model.key !== modelKeyValue) } : draft)) ?? current,
+    )
+  }, [])
+
+  const addProvider = useCallback((): void => {
+    if (config === null) return
+    const driver = config.drivers.find((entry) => entry.id === addDriver) ?? config.drivers[0]
+    if (driver === undefined) return
+    const used = new Set((drafts ?? []).map((draft) => draft.id))
+    let id = driver.id
+    let suffix = 2
+    while (used.has(id)) {
+      id = `${driver.id}-${String(suffix)}`
+      suffix += 1
+    }
+    const view: ProviderView = { config: emptyProviderConfig(driver, id), models: [], keys: { apiKey: { configured: false, writable: true } } }
+    setNotice(null)
+    setDrafts((current) => [...(current ?? []), draftFromView(view)])
+  }, [addDriver, config, drafts])
 
   const save = useCallback(async (): Promise<void> => {
-    if (drafts === null) return
-    const problems = validateDrafts(drafts, t)
+    if (drafts === null || config === null) return
+    const problems = validateDrafts(drafts, config.drivers, t)
     if (problems.length > 0) {
       setError(problems.join(' '))
       setNotice(null)
@@ -412,7 +466,7 @@ export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): J
     setError(null)
     setNotice(null)
     try {
-      const next = await api.saveModels(drafts.map(modelFromDraft))
+      const next = await api.saveProviders(drafts.map(providerFromDraft), { image: defaultImage, video: defaultVideo })
       if (!mounted.current) return
       adopt(next)
       setNotice(t('settings.saved'))
@@ -421,15 +475,15 @@ export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): J
     } finally {
       if (mounted.current) setBusy(false)
     }
-  }, [adopt, api, drafts, t])
+  }, [adopt, api, config, defaultImage, defaultVideo, drafts, t])
 
   const reset = useCallback(async (): Promise<void> => {
-    if (!confirmReset(t)) return
+    if (!confirmAction(t('settings.confirmReset'))) return
     setBusy(true)
     setError(null)
     setNotice(null)
     try {
-      const next = await api.saveModels(null)
+      const next = await api.saveProviders([], { image: '', video: '' })
       if (!mounted.current) return
       adopt(next)
       setNotice(t('settings.resetDone'))
@@ -440,12 +494,61 @@ export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): J
     }
   }, [adopt, api, t])
 
+  const writeKey = useCallback(
+    async (draft: ProviderDraft, role: 'apiKey' | 'secretKey', value: string | null): Promise<void> => {
+      setBusy(true)
+      setError(null)
+      setNotice(null)
+      try {
+        const next = await api.setProviderKey(draft.id.trim().toLowerCase(), role, value)
+        if (!mounted.current) return
+        adopt(next)
+        setNotice(t('settings.key.saved'))
+      } catch (cause) {
+        if (mounted.current) setError(failureMessage(t, cause))
+      } finally {
+        if (mounted.current) setBusy(false)
+      }
+    },
+    [adopt, api, t],
+  )
+
+  const runTest = useCallback(
+    async (draft: ProviderDraft, live: boolean): Promise<void> => {
+      setTesting(draft.id)
+      setError(null)
+      setNotice(null)
+      try {
+        const result = await api.testProvider(draft.id.trim().toLowerCase(), live)
+        if (!mounted.current) return
+        setTestResult({ id: draft.id, result })
+        const next = await api.providers()
+        if (mounted.current) adopt(next)
+      } catch (cause) {
+        if (mounted.current) setError(failureMessage(t, cause))
+      } finally {
+        if (mounted.current) setTesting(null)
+      }
+    },
+    [adopt, api, t],
+  )
+
   const writable = config?.writable !== false && config !== null
-  // Saving zero rows is the documented "use the built-in catalog" sentinel; the
-  // footer hint says so instead of letting an empty list look like a mistake.
-  const imageDrafts = drafts?.filter((draft) => draft.kind === 'image') ?? []
-  const videoDrafts = drafts?.filter((draft) => draft.kind === 'video') ?? []
-  const count = drafts?.length ?? 0
+  const viewsById = new Map((config?.providers ?? []).map((view) => [view.config.id, view]))
+  const savedIds = new Set((config?.providers ?? []).map((view) => view.config.id))
+  const imageOptions: { key: string; label: string }[] = []
+  const videoOptions: { key: string; label: string }[] = []
+  for (const draft of drafts ?? []) {
+    if (!draft.enabled) continue
+    for (const model of draft.models) {
+      if (model.id.trim() === '') continue
+      const option = { key: modelKey(draft.id, model.id), label: `${draft.label || draft.id} · ${model.label || model.id}` }
+      if (model.kind === 'image') imageOptions.push(option)
+      else videoOptions.push(option)
+    }
+  }
+  const custom = config?.custom === true
+  const providerCount = drafts?.length ?? 0
 
   return (
     <div className="agnesSet">
@@ -455,8 +558,8 @@ export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): J
         <div className="agnesSet__titleRow">
           <h2 className="agnesSet__title">{t('settings.title')}</h2>
           {config === null ? null : (
-            <span className={config.custom ? 'agnesSet__badge agnesSet__badge--custom' : 'agnesSet__badge'}>
-              {config.custom ? t('settings.badge.custom', { count }) : t('settings.badge.builtin')}
+            <span className={custom ? 'agnesSet__badge agnesSet__badge--custom' : 'agnesSet__badge'}>
+              {custom ? t('settings.badge.providers', { count: providerCount }) : t('settings.badge.builtinProviders')}
             </span>
           )}
         </div>
@@ -485,36 +588,239 @@ export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): J
         <div className="agnesSet__loading" role="status">{t('settings.loading')}</div>
       ) : null}
 
-      {drafts !== null ? (
+      {drafts !== null && config !== null ? (
         <>
-          <section className="agnesSet__group">
-            <div className="agnesSet__groupHead">
-              <h3 className="agnesSet__groupTitle">{t('settings.group.image')}</h3>
-              <span className="agnesSet__count">{t('settings.group.count', { count: imageDrafts.length })}</span>
-              <span className="agnesSet__spacer" />
-              <button type="button" className="agnesSet__add" disabled={!writable || busy} onClick={() => add('image')}>
-                + {t('settings.addImage')}
-              </button>
+          <section className="agnesSet__defaults">
+            <h3 className="agnesSet__groupTitle">{t('settings.defaults.title')}</h3>
+            <div className="agnesSet__grid">
+              <label className="agnesSet__field">
+                <span className="agnesSet__label">{t('settings.defaults.image')}</span>
+                <select className="agnesSet__input" value={defaultImage} disabled={!writable || busy} onChange={(event) => setDefaultImage(event.target.value)}>
+                  <option value="">{t('settings.defaults.auto')}</option>
+                  {imageOptions.map((option) => (
+                    <option key={option.key} value={option.key}>{option.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="agnesSet__field">
+                <span className="agnesSet__label">{t('settings.defaults.video')}</span>
+                <select className="agnesSet__input" value={defaultVideo} disabled={!writable || busy} onChange={(event) => setDefaultVideo(event.target.value)}>
+                  <option value="">{t('settings.defaults.auto')}</option>
+                  {videoOptions.map((option) => (
+                    <option key={option.key} value={option.key}>{option.label}</option>
+                  ))}
+                </select>
+              </label>
             </div>
-            {imageDrafts.length === 0 ? <p className="agnesSet__empty">{t('settings.group.empty')}</p> : null}
-            {imageDrafts.map((draft) => (
-              <ModelCard key={draft.key} draft={draft} t={t} disabled={!writable || busy} onChange={patch} onRemove={remove} />
-            ))}
           </section>
 
-          <section className="agnesSet__group">
-            <div className="agnesSet__groupHead">
-              <h3 className="agnesSet__groupTitle">{t('settings.group.video')}</h3>
-              <span className="agnesSet__count">{t('settings.group.count', { count: videoDrafts.length })}</span>
+          {drafts.map((draft) => {
+            const driver = config.drivers.find((entry) => entry.id === draft.driver)
+            const saved = viewsById.get(draft.id)
+            const badge = keyBadge(t, saved?.keys.apiKey)
+            const secretBadge = driver?.auth.secretRoles.includes('secretKey') === true ? keyBadge(t, saved?.keys.secretKey) : undefined
+            const savedAndUnchanged = savedIds.has(draft.id)
+            return (
+              <details className="agnesSet__provider" key={draft.key} open={providerCount <= 2}>
+                <summary className="agnesSet__providerHead">
+                  <span className="agnesSet__providerName">{draft.label.trim() === '' ? draft.id || t('settings.provider.unnamed') : draft.label}</span>
+                  <span className="agnesSet__providerDriver">{driver?.label ?? draft.driver}</span>
+                  <span className={badge.ok ? 'agnesSet__badge agnesSet__badge--key' : 'agnesSet__badge agnesSet__badge--warn'}>{badge.text}</span>
+                  {secretBadge === undefined ? null : <span className={secretBadge.ok ? 'agnesSet__badge agnesSet__badge--key' : 'agnesSet__badge agnesSet__badge--warn'}>{t('settings.key.secret')} {secretBadge.text}</span>}
+                  <span className="agnesSet__spacer" />
+                  <label className="agnesSet__check" title={t('settings.provider.enabled')}>
+                    <input
+                      type="checkbox"
+                      checked={draft.enabled}
+                      disabled={!writable || busy}
+                      onChange={(event) => patchProvider(draft.key, { enabled: event.target.checked })}
+                    />
+                    {t('settings.provider.enabled')}
+                  </label>
+                  <button type="button" className="agnesSet__mini" disabled={!writable || busy || testing !== null || !savedIds.has(draft.id.trim().toLowerCase())} onClick={() => void runTest(draft, false)}>
+                    {testing === draft.id ? t('settings.testing') : t('settings.test')}
+                  </button>
+                  <button type="button" className="agnesSet__mini" disabled={!writable || busy || testing !== null || !savedIds.has(draft.id.trim().toLowerCase())} onClick={() => void runTest(draft, true)}>
+                    {t('settings.testLive')}
+                  </button>
+                  <button type="button" className="agnesSet__remove" disabled={!writable || busy} aria-label={t('settings.provider.remove')} title={t('settings.provider.remove')} onClick={() => removeProvider(draft.key)}>
+                    ×
+                  </button>
+                </summary>
+
+                <div className="agnesSet__providerBody">
+                  <div className="agnesSet__grid">
+                    <label className="agnesSet__field">
+                      <span className="agnesSet__label">{t('settings.provider.id')}</span>
+                      <input className="agnesSet__input" value={draft.id} disabled={!writable || busy} spellCheck={false} onChange={(event) => patchProvider(draft.key, { id: event.target.value.toLowerCase() })} />
+                    </label>
+                    <label className="agnesSet__field">
+                      <span className="agnesSet__label">{t('settings.provider.label')}</span>
+                      <input className="agnesSet__input" value={draft.label} disabled={!writable || busy} placeholder={driver?.label ?? ''} onChange={(event) => patchProvider(draft.key, { label: event.target.value })} />
+                    </label>
+                    <label className="agnesSet__field">
+                      <span className="agnesSet__label">{t('settings.provider.driver')}</span>
+                      <select className="agnesSet__input" value={draft.driver} disabled={!writable || busy} onChange={(event) => patchProvider(draft.key, { driver: event.target.value })}>
+                        {config.drivers.map((entry) => (
+                          <option key={entry.id} value={entry.id}>{entry.label}（{entry.id}）</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="agnesSet__field">
+                      <span className="agnesSet__label">{t('settings.provider.baseUrl')}</span>
+                      <input className="agnesSet__input" value={draft.baseUrl} disabled={!writable || busy} placeholder={driver?.defaultBaseUrl ?? ''} spellCheck={false} onChange={(event) => patchProvider(draft.key, { baseUrl: event.target.value })} />
+                    </label>
+                    <label className="agnesSet__field">
+                      <span className="agnesSet__label">{t('settings.provider.timeout')}</span>
+                      <input className="agnesSet__input" type="number" min={0} step={1000} value={draft.timeoutMs} disabled={!writable || busy} placeholder={String(driver?.defaultTimeoutMs ?? 0)} onChange={(event) => patchProvider(draft.key, { timeoutMs: event.target.value })} />
+                    </label>
+                  </div>
+
+                  <div className="agnesSet__keyRow">
+                    <label className="agnesSet__field agnesSet__field--grow">
+                      <span className="agnesSet__label">{t('settings.key.apiKey')} <code>{draft.apiKeyEnv || `（${t('settings.key.auto')}）`}</code></span>
+                      <input
+                        className="agnesSet__input"
+                        type="password"
+                        autoComplete="off"
+                        value={draft.keyInput}
+                        disabled={!writable || busy}
+                        placeholder={badge.ok ? t('settings.key.placeholderSet') : t('settings.key.placeholder')}
+                        onChange={(event) => patchProvider(draft.key, { keyInput: event.target.value })}
+                      />
+                    </label>
+                    <button type="button" className="agnesSet__mini" disabled={!writable || busy || draft.keyInput.trim() === ''} onClick={() => void writeKey(draft, 'apiKey', draft.keyInput)}>
+                      {t('settings.key.save')}
+                    </button>
+                    <button type="button" className="agnesSet__mini" disabled={!writable || busy} onClick={() => void writeKey(draft, 'apiKey', null)}>
+                      {t('settings.key.clear')}
+                    </button>
+                  </div>
+                  <p className="agnesSet__hint">{t('settings.key.hint')}</p>
+
+                  {driver?.auth.secretRoles.includes('secretKey') === true ? (
+                    <div className="agnesSet__keyRow">
+                      <label className="agnesSet__field agnesSet__field--grow">
+                        <span className="agnesSet__label">{t('settings.key.secretKey')} <code>{draft.secretKeyEnv || `（${t('settings.key.auto')}）`}</code></span>
+                        <input
+                          className="agnesSet__input"
+                          type="password"
+                          autoComplete="off"
+                          value={draft.secretKeyInput}
+                          disabled={!writable || busy}
+                          placeholder={secretBadge?.ok === true ? t('settings.key.placeholderSet') : t('settings.key.placeholder')}
+                          onChange={(event) => patchProvider(draft.key, { secretKeyInput: event.target.value })}
+                        />
+                      </label>
+                      <button type="button" className="agnesSet__mini" disabled={!writable || busy || draft.secretKeyInput.trim() === ''} onClick={() => void writeKey(draft, 'secretKey', draft.secretKeyInput)}>
+                        {t('settings.key.save')}
+                      </button>
+                      <button type="button" className="agnesSet__mini" disabled={!writable || busy} onClick={() => void writeKey(draft, 'secretKey', null)}>
+                        {t('settings.key.clear')}
+                      </button>
+                    </div>
+                  ) : null}
+
+                  <details className="agnesSet__advanced">
+                    <summary>{t('settings.provider.advanced')}</summary>
+                    <div className="agnesSet__grid">
+                      <label className="agnesSet__field">
+                        <span className="agnesSet__label">{t('settings.provider.authType')}</span>
+                        <select className="agnesSet__input" value={draft.authType} disabled={!writable || busy} onChange={(event) => patchProvider(draft.key, { authType: event.target.value as ProviderAuthKind })}>
+                          {PROVIDER_AUTH_KINDS.filter((kind) => driver?.auth.supported.includes(kind) === true || kind === 'auto').map((kind) => (
+                            <option key={kind} value={kind}>{kind}</option>
+                          ))}
+                          {driver?.auth.supported.includes('bearer') === false && driver?.auth.supported.includes('header') === false ? null : null}
+                        </select>
+                      </label>
+                      <label className="agnesSet__field">
+                        <span className="agnesSet__label">{t('settings.provider.apiKeyEnv')}</span>
+                        <input className="agnesSet__input" value={draft.apiKeyEnv} disabled={!writable || busy} placeholder={draft.apiKeyEnv === '' ? t('settings.key.auto') : ''} spellCheck={false} onChange={(event) => patchProvider(draft.key, { apiKeyEnv: event.target.value })} />
+                      </label>
+                      <label className="agnesSet__field">
+                        <span className="agnesSet__label">{t('settings.provider.secretKeyEnv')}</span>
+                        <input className="agnesSet__input" value={draft.secretKeyEnv} disabled={!writable || busy} spellCheck={false} onChange={(event) => patchProvider(draft.key, { secretKeyEnv: event.target.value })} />
+                      </label>
+                      <label className="agnesSet__field">
+                        <span className="agnesSet__label">{t('settings.provider.headerName')}</span>
+                        <input className="agnesSet__input" value={draft.headerName} disabled={!writable || busy} spellCheck={false} onChange={(event) => patchProvider(draft.key, { headerName: event.target.value })} />
+                      </label>
+                      <label className="agnesSet__field">
+                        <span className="agnesSet__label">{t('settings.provider.headerPrefix')}</span>
+                        <input className="agnesSet__input" value={draft.headerPrefix} disabled={!writable || busy} spellCheck={false} onChange={(event) => patchProvider(draft.key, { headerPrefix: event.target.value })} />
+                      </label>
+                      <label className="agnesSet__field">
+                        <span className="agnesSet__label">{t('settings.provider.queryParam')}</span>
+                        <input className="agnesSet__input" value={draft.queryParam} disabled={!writable || busy} spellCheck={false} onChange={(event) => patchProvider(draft.key, { queryParam: event.target.value })} />
+                      </label>
+                    </div>
+                    <label className="agnesSet__field">
+                      <span className="agnesSet__label">{t('settings.provider.headers')}</span>
+                      <input className="agnesSet__input" value={draft.headers} disabled={!writable || busy} spellCheck={false} placeholder='{"X-Runway-Version":"2024-11-06"}' onChange={(event) => patchProvider(draft.key, { headers: event.target.value })} />
+                    </label>
+                    <label className="agnesSet__field">
+                      <span className="agnesSet__label">{t('settings.provider.params')}</span>
+                      <input className="agnesSet__input" value={draft.params} disabled={!writable || busy} spellCheck={false} placeholder='{"region":"cn-beijing"}' onChange={(event) => patchProvider(draft.key, { params: event.target.value })} />
+                    </label>
+                    <label className="agnesSet__check">
+                      <input type="checkbox" checked={draft.allowPrivate} disabled={!writable || busy} onChange={(event) => patchProvider(draft.key, { allowPrivate: event.target.checked })} />
+                      {t('settings.provider.allowPrivate')}
+                    </label>
+                  </details>
+
+                  <div className="agnesSet__groupHead">
+                    <h4 className="agnesSet__groupTitle">{t('settings.provider.models', { count: draft.models.length })}</h4>
+                    <span className="agnesSet__spacer" />
+                    <button type="button" className="agnesSet__add" disabled={!writable || busy} onClick={() => addModel(draft.key, 'image')}>+ {t('settings.addImage')}</button>
+                    <button type="button" className="agnesSet__add" disabled={!writable || busy} onClick={() => addModel(draft.key, 'video')}>+ {t('settings.addVideo')}</button>
+                  </div>
+                  {draft.models.length === 0 ? <p className="agnesSet__empty">{t('settings.group.empty')}</p> : null}
+                  {draft.models.map((model) => (
+                    <ModelRow
+                      key={model.key}
+                      draft={model}
+                      t={t}
+                      disabled={!writable || busy}
+                      onChange={(patch) => patchModel(draft.key, model.key, patch)}
+                      onRemove={() => removeModel(draft.key, model.key)}
+                    />
+                  ))}
+                  {savedAndUnchanged ? null : <p className="agnesSet__hint">{t('settings.provider.unsaved')}</p>}
+                </div>
+              </details>
+            )
+          })}
+
+          {testResult !== null ? (
+            <div className={testResult.result.ok ? 'agnesSet__notice' : 'agnesSet__error'} role="status">
+              <strong>{t('settings.testResult', { id: testResult.id })}</strong>
+              <ul className="agnesSet__checks">
+                {testResult.result.checks.map((check) => (
+                  <li key={check.name} className={check.ok ? 'agnesSet__checkOk' : 'agnesSet__checkFail'}>
+                    {check.ok ? '✓' : '✗'} {check.name}{check.detail === undefined ? '' : `：${check.detail}`}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          <section className="agnesSet__addProvider">
+            <h3 className="agnesSet__groupTitle">{t('settings.provider.add')}</h3>
+            <div className="agnesSet__grid">
+              <label className="agnesSet__field">
+                <span className="agnesSet__label">{t('settings.provider.driver')}</span>
+                <select className="agnesSet__input" value={addDriver} disabled={!writable || busy} onChange={(event) => setAddDriver(event.target.value)}>
+                  {config.drivers.map((driver) => (
+                    <option key={driver.id} value={driver.id}>{driver.label}（{driver.id}）</option>
+                  ))}
+                </select>
+              </label>
               <span className="agnesSet__spacer" />
-              <button type="button" className="agnesSet__add" disabled={!writable || busy} onClick={() => add('video')}>
-                + {t('settings.addVideo')}
+              <button type="button" className="agnesSet__save" disabled={!writable || busy || config.drivers.length === 0} onClick={addProvider}>
+                + {t('settings.provider.addButton')}
               </button>
             </div>
-            {videoDrafts.length === 0 ? <p className="agnesSet__empty">{t('settings.group.empty')}</p> : null}
-            {videoDrafts.map((draft) => (
-              <ModelCard key={draft.key} draft={draft} t={t} disabled={!writable || busy} onChange={patch} onRemove={remove} />
-            ))}
+            <p className="agnesSet__hint">{t('settings.provider.addHint')}</p>
           </section>
 
           <footer className="agnesSet__foot">
@@ -525,10 +831,13 @@ export function AgnesSettingsPage({ api, t, locale }: AgnesSettingsPageProps): J
               {t('settings.reset')}
             </button>
             <span className="agnesSet__spacer" />
-            <span className="agnesSet__hint">{t('settings.resetHint', { count: BUILTIN_MODELS.length })}</span>
+            <span className="agnesSet__hint">{t('settings.resetHint')}</span>
           </footer>
         </>
       ) : null}
     </div>
   )
 }
+
+/** Re-export the built-in provider id so tests can point at it. */
+export { DEFAULT_PROVIDER_ID }

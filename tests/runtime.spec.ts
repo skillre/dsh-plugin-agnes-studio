@@ -14,7 +14,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openStore, isStoreId, newGenerationId } from '../src/store.js'
 import { createRuntime, defaultRequest as defaultRequestWithModels } from '../src/runtime.js'
 import { StudioError } from '../src/errors.js'
-import type { AgnesClient, ClientDeps } from '../src/agnes.js'
+import type { AgnesClient } from '../src/agnes.js'
+import type { Catalog } from '../src/providers/catalog.js'
+import type { DriverEnv, DriverRegistry, MediaDriver, ProviderClient } from '../src/providers/types.js'
+import type { ProviderConfig } from '../src/types.js'
 import { createExecuteRoute, createMediaRoute, parseRange, EXECUTE_PATH } from '../src/transport.js'
 import {
   BUILTIN_MODELS,
@@ -101,6 +104,89 @@ function fakeClient(overrides: Partial<AgnesClient> = {}): AgnesClient {
   }
 }
 
+/** The system-model view of the shipped catalog, as one provider owns it. */
+function systemModels(): readonly import('../src/types.js').ModelSpec[] {
+  return BUILTIN_MODELS.map((model) => ({ ...model, providerId: 'agnes', providerLabel: 'Agnes AI', key: `agnes/${model.id}` }))
+}
+
+/** A fake driver returning one injected client. */
+function fakeDriver(client: AgnesClient): MediaDriver {
+  return {
+    id: 'agnes',
+    label: 'Agnes AI',
+    kinds: ['image', 'video'],
+    auth: { defaultKind: 'bearer', supported: ['bearer'], secretRoles: ['apiKey'] },
+    defaultBaseUrl: 'https://apihub.agnes-ai.com/v1',
+    defaultTimeoutMs: 1000,
+    defaultModels: BUILTIN_MODELS.map((model) => ({
+      id: model.id,
+      kind: model.kind,
+      label: model.label,
+      note: model.note,
+      sizes: [...model.sizes],
+      ratios: [...model.ratios],
+      modes: [...model.modes],
+      seconds: [...model.seconds],
+      maxImages: model.maxImages,
+      supportsVideoReference: model.supportsVideoReference,
+      supportsAudioReference: model.supportsAudioReference,
+      extra: '',
+    })),
+    createClient(_env: DriverEnv): ProviderClient {
+      return client
+    },
+  }
+}
+
+/** Build the one-provider catalog the runtime resolves against in these tests. */
+function catalogWith(): Catalog {
+  const models = systemModels()
+  const raw: ProviderConfig = {
+    id: 'agnes',
+    label: 'Agnes AI',
+    driver: 'agnes',
+    baseUrl: 'https://apihub.agnes-ai.com/v1',
+    enabled: true,
+    apiKeyEnv: 'AGNES_API_KEY',
+    secretKeyEnv: '',
+    authType: 'auto',
+    headerName: 'Authorization',
+    headerPrefix: '',
+    queryParam: 'key',
+    allowPrivate: false,
+    headers: '',
+    params: '',
+    timeoutMs: 1000,
+    models: [],
+  }
+  return {
+    providers: [
+      {
+        id: 'agnes',
+        label: 'Agnes AI',
+        driver: 'agnes',
+        baseUrl: 'https://apihub.agnes-ai.com/v1',
+        enabled: true,
+        apiKeyEnv: 'AGNES_API_KEY',
+        secretKeyEnv: '',
+        authType: 'auto',
+        headerName: 'Authorization',
+        headerPrefix: '',
+        queryParam: 'key',
+        allowPrivate: false,
+        headers: {},
+        params: {},
+        timeoutMs: 1000,
+        models,
+        raw,
+      },
+    ],
+    models,
+    defaults: { image: 'agnes/agnes-image-2.5-flash', video: 'agnes/agnes-video-2.5' },
+    custom: false,
+  }
+}
+
 /** Build a runtime over the temp directory with an injected client. */
 async function runtimeWith(
   client: AgnesClient,
@@ -114,23 +200,24 @@ async function runtimeWith(
   } = {},
 ) {
   const store = await openStore(dataDir, 5)
+  const driver = fakeDriver(client)
+  const registry: DriverRegistry = { get: (id) => (id === 'agnes' ? driver : undefined), list: () => [driver] }
   return createRuntime({
     store,
-    baseUrl: 'https://apihub.agnes-ai.com/v1',
-    resolveKey: async () => {
+    catalog: catalogWith,
+    registry,
+    resolveSecrets: async () => {
       const key = options.key ?? 'sk-test'
-      if (key === '') throw new Error('no key')
-      return { key, source: 'credential' as const }
+      if (key === '') throw new StudioError('key-missing', 'no key', { envName: 'AGNES_API_KEY' })
+      return { secrets: { apiKey: key }, source: 'credential' as const }
     },
     imageTimeoutMs: 1000,
     videoTimeoutMs: 1000,
     pollIntervalMs: 1,
     maxMediaBytes: 1024 * 1024,
-    models: () => BUILTIN_MODELS,
     ...(options.retryAttempts === undefined ? {} : { retryAttempts: options.retryAttempts }),
     ...(options.retryBaseDelayMs === undefined ? {} : { retryBaseDelayMs: options.retryBaseDelayMs }),
     ...(options.retryMaxDelayMs === undefined ? {} : { retryMaxDelayMs: options.retryMaxDelayMs }),
-    clientFactory: () => client,
   })
 }
 
@@ -259,7 +346,7 @@ describe('runtime', () => {
 
   it('refuses to generate when no key is configured', async () => {
     const runtime = await runtimeWith(fakeClient(), { key: '' })
-    await expect(runtime.generate(defaultRequest('image', 'x'))).rejects.toMatchObject({ code: 'not-configured' })
+    await expect(runtime.generate(defaultRequest('image', 'x'))).rejects.toMatchObject({ code: 'key-missing' })
     // A refused request must not leave a record behind.
     expect((await runtime.state()).generations).toEqual([])
   })
@@ -621,7 +708,7 @@ describe('continue editing', () => {
     })
   })
 
-  it('refuses a stored reference on a video request, which needs a public address', async () => {
+  it('resolves a stored image reference on a video request (image-to-video)', async () => {
     const runtime = await runtimeWith(fakeClient())
     const source = await runtime.generate(defaultRequest('image', 'a red apple'))
     const video: VideoRequest = {
@@ -634,7 +721,9 @@ describe('continue editing', () => {
       seconds: 5,
       references: [{ kind: 'image', generationId: source.id }],
     }
-    await expect(runtime.start(video)).rejects.toMatchObject({ code: 'invalid-reference' })
+    const generation = await runtime.generate(video)
+    expect(generation.status).toBe('succeeded')
+    expect(generation.kind).toBe('video')
   })
 
   it('re-resolves the symbolic reference on retry', async () => {
@@ -876,7 +965,7 @@ describe('routes', () => {
     const { body } = await rpc(runtime, { action: 'start', request: defaultRequest('image', 'x') })
     const parsed = body as { result: { ok: boolean; error: { code: string } } }
     expect(parsed.result.ok).toBe(false)
-    expect(parsed.result.error.code).toBe('agnes-studio/not-configured')
+    expect(parsed.result.error.code).toBe('agnes-studio/key-missing')
   })
 
   it('accepts a stored-generation reference at the fence', async () => {
@@ -887,6 +976,16 @@ describe('routes', () => {
     const parsed = body as { result: { ok: boolean; error: { code: string } } }
     expect(parsed.result.ok).toBe(false)
     expect(parsed.result.error.code).toBe('agnes-studio/invalid-reference')
+  })
+
+  it('accepts a provider id in a generation request at the fence', async () => {
+    // The Client sends `provider` now; a strict wire schema that forgot the field
+    // would reject every panel submission as a bad-request.
+    const runtime = await runtimeWith(fakeClient())
+    const request = { ...defaultRequest('image', 'a red apple'), provider: 'agnes' }
+    const { body } = await rpc(runtime, { action: 'start', request })
+    const parsed = body as { result: { ok: boolean; error?: { code: string } } }
+    expect(parsed.result.ok).toBe(true)
   })
 
   it('serves stored media over the media route with no-store-safe headers', async () => {

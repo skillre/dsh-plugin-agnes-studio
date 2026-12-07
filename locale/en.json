@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Agnes Studio",
-    "description": "Generate images and video with Agnes' free models from a sidebar panel or the agnes_image / agnes_video session tools, with a configurable model catalog in DSH Settings.",
+    "title": "Media Studio",
+    "description": "A general media studio: connect image/video providers (Agnes, Volcengine Ark, DashScope, OpenAI, Kling) in DSH Settings, generate from the sidebar panel or with the media_image / media_video tools, and let the agent configure providers through conversation.",
     "detail": "docs/DETAIL.md"
   }
 }

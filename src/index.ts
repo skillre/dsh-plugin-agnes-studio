@@ -1,65 +1,68 @@
 /**
- * Host entry of Agnes Studio.
+ * Host entry of Media Studio.
  *
- * Ownership split: this half owns the API key resolution, the generation store,
- * the upstream calls, the two Connection routes and the model catalog settings;
- * the Client half owns only view state (which tab, the form draft, the in-flight
- * spinner). Everything registered here belongs to this plugin's Fiber, so
- * stopping or updating the row releases the routes, the tools and the store
- * handle with no residue.
+ * Ownership split: this half owns provider/model configuration, secret
+ * resolution, the generation store, the upstream calls through drivers, the two
+ * Connection routes and the agent tools; the Client half owns only view state.
  *
- * Key resolution order, per operation rather than cached at mount, so a rotated
- * key reaches the next request without a restart:
- * 1. the DSH credentials service record named by `credentialRef`;
- * 2. the environment variable named by `apiKeyEnv`;
- * 3. nothing — reported as `not-configured`, never as an empty Bearer token.
+ * Key resolution is per operation, through the DSH credentials service with the
+ * documented environment fallback, so a rotated key reaches the next request
+ * without a restart.
  *
- * ## Live model catalog
+ * ## Live configuration
  *
- * `models` is a VOLATILE config field. Saving the catalog from DSH settings
- * commits it into the running references without remounting the row (see
- * `config.ts`), and the loader then emits `loader/volatile-update` to this
- * Fiber. Two things follow, both handled below: every request validates against
- * a getter over the live reference, and the model-facing tools are re-registered
- * so their `enum`s describe the new catalog too.
+ * `providers`, `defaultImageModel`, `defaultVideoModel` and the legacy `models`
+ * are VOLATILE config fields. Saving from DSH settings commits into the running
+ * references without remounting the row (see `config.ts`), and the loader emits
+ * `loader/volatile-update` to this Fiber. Two things follow: every request
+ * resolves through a getter over the live references, and the model-facing tools
+ * are re-registered so their enums describe the new catalog.
  */
 
 import type { Context } from '@deepseek-ai/cordis'
 import { homedir } from 'node:os'
-import { Config, createModelResolver, modelsGet, resolveConfig, resolveDataDir } from './config.js'
+import { Config, createModelResolver, defaultModelGet, modelsGet, providersGet, resolveConfig, resolveDataDir } from './config.js'
 import type { StudioConfig } from './config.js'
-import { notConfigured, StudioError } from './errors.js'
-import { createRuntime, type KeyResolver, type ModelSettingsPort } from './runtime.js'
+import { keyMissing, notConfigured, StudioError } from './errors.js'
+import { createRuntime, type ModelSettingsPort, type ProviderSecretResolver } from './runtime.js'
+import { createProviderSettings, type ProviderSettingsPort, type ProviderSettingsStore } from './providerSettings.js'
+import { resolveCatalog, type Catalog } from './providers/catalog.js'
+import { createDriverRegistry } from './providers/registry.js'
+import type { DriverRegistry, ResolvedProvider } from './providers/types.js'
+import { registerProviderSkill } from './skill.js'
 import { openStore } from './store.js'
 import { createExecuteRoute, createMediaRoute } from './transport.js'
 import type { HostConnection } from './transport.js'
 import { registerAgentTools, type Disposer } from './tools.js'
-import { BUILTIN_MODELS, LIMITS, modelConfigToSpecs, type KeySource, type ModelConfig, type ModelSpec, type ModelsConfig } from './types.js'
+import {
+  BUILTIN_MODELS,
+  LIMITS,
+  modelConfigToSpecs,
+  type KeySource,
+  type ModelConfig,
+  type ModelSpec,
+  type ModelsConfig,
+  type ProviderConfig,
+  type ProviderKeyStatus,
+  type ProvidersConfig,
+} from './types.js'
 
-export { Config, resolveConfig, modelsGet, createModelResolver }
+export { Config, resolveConfig, modelsGet, providersGet, createModelResolver, defaultModelGet }
 export { createRuntime } from './runtime.js'
 export { openStore } from './store.js'
 export { createClient, buildImageBody, buildVideoBody, validateRequest, sniffMediaType } from './agnes.js'
+export { createDriverRegistry } from './providers/registry.js'
+export { createProviderSettings } from './providerSettings.js'
 export { StudioError } from './errors.js'
 export const name = 'skillre-agnes-studio'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
-    /**
-     * A volatile config value was committed into the running Fiber.
-     *
-     * Dispatched to the owning Fiber only, with the changed config paths; every
-     * value is already committed when it fires.
-     */
     'loader/volatile-update'(paths: readonly (readonly string[])[]): void
   }
 }
 
-/**
- * Required services. `connection` provides the authenticated Client routes; it
- * is a hard dependency so a profile without it fails loudly instead of mounting
- * a panel that can never be reached.
- */
+/** Required services: Connection provides the authenticated Client routes. */
 export const inject = ['connection']
 
 /** Read an optional Cordis service without declaring it required. */
@@ -70,16 +73,12 @@ function service<T>(ctx: Context, key: string): T | undefined {
 /** The credential service face this plugin uses. */
 interface Credentials {
   resolve(ref: string): Promise<{ value: string; source: string } | undefined>
+  describe(ref: string): Promise<{ configured: boolean; source?: string; writable: boolean; masked?: string }>
+  set(ref: string, value: string): Promise<void>
+  unset(ref: string): Promise<void>
 }
 
-/**
- * The credential service may be supplied as a value or as a getter.
- *
- * A getter lets `apply` resolve it per operation instead of capturing whatever existed
- * at mount time: a credentials service mounted after this row would otherwise be
- * invisible for the plugin's whole lifetime, hiding a GUI-set key.
- */
-type CredentialsAccess = Credentials | (() => Credentials | undefined) | undefined
+type CredentialsAccess = (() => Credentials | undefined) | undefined
 
 /** The attachment service face the image tool uses. */
 interface Attachments {
@@ -100,14 +99,7 @@ interface SettingsService {
   update(ns: string, patch: object, expectedRevision?: number): Promise<void>
 }
 
-/**
- * The profile entry this plugin row is loaded from.
- *
- * `id` is PATH-QUALIFIED for a row inserted by a bundle patch (for example
- * `include:skillre-agnes-studio`), while DSH's settings service keys its
- * namespaces by the row's own `options.id`. Both are needed: the latter is what
- * `describe()` / `update()` address, the former identifies the entry.
- */
+/** The profile entry this plugin row is loaded from. */
 interface LoaderEntry {
   readonly id: string
   readonly options?: { readonly id?: string }
@@ -126,56 +118,190 @@ interface ConfigEditor {
   ): Promise<void>
 }
 
-/**
- * Build the key resolver for one configuration.
- *
- * The credentials service is consulted first because it is the managed store a
- * user can write through the GUI; the environment is the documented fallback for
- * a headless profile. A blank value counts as absent at both layers, so a stray
- * empty variable cannot masquerade as a configured key.
- */
-export function createKeyResolver(config: StudioConfig, credentials: CredentialsAccess, env: NodeJS.ProcessEnv): KeyResolver {
-  return async () => {
-    const store = typeof credentials === 'function' ? credentials() : credentials
-    if (store !== undefined) {
-      try {
-        const resolved = await store.resolve(config.credentialRef)
-        if (resolved !== undefined && resolved.value.trim() !== '') {
-          return { key: resolved.value.trim(), source: 'credential' as KeySource }
-        }
-      } catch {
-        // A failing credential store must not hide a working environment key.
-      }
-    }
-    const fromEnv = env[config.apiKeyEnv]?.trim()
-    if (fromEnv !== undefined && fromEnv !== '') return { key: fromEnv, source: 'environment' as KeySource }
-    throw notConfigured()
-  }
-}
-
-/** Whether a resolved key exists, without leaking the value. */
-async function configured(resolve: KeyResolver): Promise<boolean> {
-  try {
-    const resolved = await resolve()
-    return resolved.key !== ''
-  } catch {
-    return false
-  }
-}
-
 /** Locate this row's own settings descriptor, without trusting its position. */
 function ownDescriptor(settings: SettingsService, entryId: string): SettingsDescriptor | undefined {
   return settings.describe({ redactSecrets: true }).find((descriptor) => descriptor.ns === entryId)
 }
 
 /**
- * Build the settings port for the model catalog.
+ * The one settings writer used by both the provider settings port and the legacy
+ * model catalog port.
  *
- * The DSH settings service is the intended writer: it validates against the
- * plugin's Config schema, persists the profile override, and commits a
- * volatile-only change into the running Fiber. `configEditor` is the fallback
- * for a deployment that mounts the editor but not the forms service; it produces
- * the same Loader update, so a volatile-only save still applies live.
+ * `settings.update` is the intended path (it validates against the Config schema
+ * and commits volatile-only changes live); `configEditor` is the fallback for a
+ * deployment that mounts the editor but not the forms service.
+ */
+interface SettingsWriter {
+  readonly writable: boolean
+  readonly writeError?: string
+  update(patch: Record<string, unknown>): Promise<void>
+}
+
+/** Build the settings writer around this row. */
+export function createSettingsWriter(ctx: Context, entry: LoaderEntry | undefined): SettingsWriter {
+  const read = (): SettingsWriter => {
+    const settings = service<SettingsService>(ctx, 'settings')
+    const editor = service<ConfigEditor>(ctx, 'configEditor')
+    const writable = settings !== undefined ? settings.writable !== false : editor !== undefined
+    return {
+      writable,
+      ...(writable ? {} : { writeError: '当前 profile 不可写，配置只能通过 profile 文件修改。' }),
+      async update(patch) {
+        if (entry === undefined) throw new StudioError('storage-failed', '找不到当前插件的配置行，无法保存设置。')
+        const settingsService = service<SettingsService>(ctx, 'settings')
+        if (settingsService !== undefined) {
+          if (settingsService.writable === false) throw new StudioError('storage-failed', '当前 profile 不可写，无法保存设置。')
+          const ns = entryNamespace(entry)
+          const descriptor = ownDescriptor(settingsService, ns)
+          try {
+            await settingsService.update(ns, patch, descriptor?.revision)
+          } catch (error) {
+            throw new StudioError('storage-failed', `保存设置失败：${error instanceof Error ? error.message : String(error)}`)
+          }
+          return
+        }
+        const editor = service<ConfigEditor>(ctx, 'configEditor')
+        if (editor === undefined) throw new StudioError('storage-failed', '当前部署没有挂载 DSH 设置服务，无法保存设置。')
+        try {
+          await editor.edit(entry, (current) => ({ ...current, ...patch }))
+        } catch (error) {
+          throw new StudioError('storage-failed', `保存设置失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+      },
+    }
+  }
+  return read()
+}
+
+/** Build the provider secret resolver used per operation. */
+export function createProviderSecretResolver(
+  credentials: CredentialsAccess,
+  env: NodeJS.ProcessEnv,
+  registry: DriverRegistry,
+): ProviderSecretResolver {
+  const resolveRef = async (label: string, ref: string, required: boolean): Promise<{ value: string; source: KeySource } | undefined> => {
+    if (ref === '') {
+      if (required) throw keyMissing(label, '（未配置凭据引用名）')
+      return undefined
+    }
+    const store = credentials?.()
+    if (store !== undefined) {
+      try {
+        const resolved = await store.resolve(ref)
+        if (resolved !== undefined && resolved.value.trim() !== '') {
+          return { value: resolved.value.trim(), source: resolved.source === 'environment' ? 'environment' : 'credential' }
+        }
+      } catch {
+        // A failing credential store must not hide a working environment key.
+      }
+    }
+    const fromEnv = env[ref]?.trim()
+    if (fromEnv !== undefined && fromEnv !== '') return { value: fromEnv, source: 'environment' }
+    if (required) throw keyMissing(label, ref)
+    return undefined
+  }
+  return async (provider) => {
+    const driver = registry.get(provider.driver)
+    const needsSecret = driver?.auth.secretRoles.includes('secretKey') === true || provider.secretKeyEnv !== ''
+    const apiKey = await resolveRef(provider.label, provider.apiKeyEnv, true)
+    if (apiKey === undefined) throw keyMissing(provider.label, provider.apiKeyEnv)
+    const secretKey = needsSecret ? await resolveRef(provider.label, provider.secretKeyEnv, true) : undefined
+    return {
+      secrets: { apiKey: apiKey.value, ...(secretKey === undefined ? {} : { secretKey: secretKey.value }) },
+      source: apiKey.source,
+    }
+  }
+}
+
+/**
+ * The legacy single-key resolver, kept for compatibility.
+ *
+ * The provider system resolves one secret per provider operation; this wrapper
+ * answers the old `{key, source}` shape for the legacy config fields so existing
+ * tests and any external caller keep working.
+ */
+export function createKeyResolver(
+  config: StudioConfig,
+  credentials: unknown,
+  env: NodeJS.ProcessEnv,
+): () => Promise<{ key: string; source: KeySource }> {
+  const access = (): Credentials | undefined => {
+    if (typeof credentials === 'function') return (credentials as () => Credentials | undefined)()
+    return credentials === undefined || credentials === null ? undefined : (credentials as Credentials)
+  }
+  const resolver = createProviderSecretResolver(access, env, { get: () => undefined, list: () => [] } as DriverRegistry)
+  return async () => {
+    try {
+      const resolved = await resolver({
+        id: 'agnes',
+        label: 'Agnes AI',
+        driver: 'agnes',
+        apiKeyEnv: config.credentialRef.trim() !== '' ? config.credentialRef : config.apiKeyEnv,
+        secretKeyEnv: '',
+      })
+      return { key: resolved.secrets.apiKey, source: resolved.source }
+    } catch {
+      throw notConfigured()
+    }
+  }
+}
+
+/** Build the provider settings port for this profile. */
+export function createProviderPort(
+  ctx: Context,
+  entry: LoaderEntry | undefined,
+  registry: DriverRegistry,
+  readProviders: () => readonly ProviderConfig[],
+  readDefaults: () => { readonly image: string; readonly video: string },
+  readLegacy: () => { readonly baseUrl: string; readonly credentialRef: string; readonly apiKeyEnv: string; readonly models: readonly ModelConfig[] },
+  resolveSecrets: ProviderSecretResolver,
+): ProviderSettingsPort {
+  const writer = createSettingsWriter(ctx, entry)
+  const store: ProviderSettingsStore = { writable: writer.writable, ...(writer.writeError === undefined ? {} : { writeError: writer.writeError }), update: writer.update }
+  return createProviderSettings({
+    registry,
+    store,
+    readProviders,
+    readDefaults,
+    readLegacy,
+    keyInfo: async (ref): Promise<ProviderKeyStatus> => {
+      const credentials = service<Credentials>(ctx, 'credentials')
+      if (credentials !== undefined) {
+        try {
+          const info = await credentials.describe(ref)
+          if (info.configured) {
+            return {
+              configured: true,
+              writable: info.writable,
+              ...(info.source === undefined ? {} : { source: info.source }),
+              ...(info.masked === undefined ? {} : { masked: info.masked }),
+            }
+          }
+        } catch {
+          // Fall through to the environment check below.
+        }
+      }
+      const fromEnv = process.env[ref]
+      return fromEnv !== undefined && fromEnv.trim() !== ''
+        ? { configured: true, source: 'environment', writable: false }
+        : { configured: false, writable: credentials !== undefined }
+    },
+    setKey: async (ref, value) => {
+      const credentials = service<Credentials>(ctx, 'credentials')
+      if (credentials === undefined) throw new StudioError('storage-failed', '当前部署没有挂载 DSH 凭据服务，无法保存密钥。')
+      if (value === null) await credentials.unset(ref)
+      else await credentials.set(ref, value)
+    },
+    resolveSecrets: async (provider) => (await resolveSecrets(provider)).secrets,
+  })
+}
+
+/**
+ * Build the legacy model catalog settings port.
+ *
+ * Kept for the old RPC actions and existing tests; new configuration goes through
+ * the provider port. The empty list retains its documented "use the shipped
+ * catalog" meaning.
  */
 export function createModelSettings(
   ctx: Context,
@@ -195,43 +321,27 @@ export function createModelSettings(
       ...(writable ? {} : { writeError: '当前 profile 不可写，模型目录只能通过配置文件修改。' }),
     }
   }
-
-  /** Validate a candidate list before it reaches the schema, for a good message. */
   const assertUsable = (models: readonly ModelConfig[]): void => {
     const { errors } = modelConfigToSpecs(models)
     if (errors.length === 0) return
     throw new StudioError('invalid-parameter', `模型目录不合法：${errors.slice(0, 4).join(' ')}`, { issues: errors.slice(0, 8) })
   }
-
   const save = async (models: readonly ModelConfig[] | null): Promise<ModelsConfig> => {
     if (models !== null) assertUsable(models)
     const next = models === null ? [] : models
-    if (entry === undefined) {
-      throw new StudioError('storage-failed', '找不到当前插件的配置行，无法保存模型目录。请从 DSH 插件设置中修改。')
-    }
+    if (entry === undefined) throw new StudioError('storage-failed', '找不到当前插件的配置行，无法保存模型目录。')
     const settings = service<SettingsService>(ctx, 'settings')
     if (settings !== undefined) {
-      if (settings.writable === false) {
-        throw new StudioError('storage-failed', '当前 profile 不可写，无法保存模型目录。')
-      }
-      // Passing the revision read just now turns a concurrent edit into a clear
-      // conflict instead of silently overwriting it.
+      if (settings.writable === false) throw new StudioError('storage-failed', '当前 profile 不可写，无法保存模型目录。')
       const ns = entryNamespace(entry)
-      const descriptor = ownDescriptor(settings, ns)
       try {
-        await settings.update(ns, { models: next }, descriptor?.revision)
+        await settings.update(ns, { models: next }, ownDescriptor(settings, ns)?.revision)
       } catch (error) {
-        // A schema/SettingsConflictError message is useful to the user; wrapping
-        // it keeps the transport from replacing it with a generic internal error.
         throw new StudioError('storage-failed', `保存模型目录失败：${error instanceof Error ? error.message : String(error)}`)
       }
     } else {
       const editor = service<ConfigEditor>(ctx, 'configEditor')
-      if (editor === undefined) {
-        throw new StudioError('storage-failed', '当前部署没有挂载 DSH 设置服务，无法保存模型目录。')
-      }
-      // Both writers funnel through the Loader, so a volatile-only change still
-      // updates the running Fiber without a restart.
+      if (editor === undefined) throw new StudioError('storage-failed', '当前部署没有挂载 DSH 设置服务，无法保存模型目录。')
       try {
         await editor.edit(entry, (current) => ({ ...current, models: next }))
       } catch (error) {
@@ -240,40 +350,83 @@ export function createModelSettings(
     }
     return read()
   }
-
   return { read, save }
 }
 
 export function apply(ctx: Context, rawConfig: Partial<StudioConfig> = {}): void {
   const config = resolveConfig(rawConfig)
   const connection = service<HostConnection>(ctx, 'connection')
-  if (!connection?.fetch?.register) throw new Error('Agnes Studio requires the current DSH Connection exact Fetch-route registry.')
+  if (!connection?.fetch?.register) throw new Error('Media Studio requires the current DSH Connection exact Fetch-route registry.')
 
-  // Lazy: the credentials service is looked up per operation, so a late mount
-  // and a rotated key both reach the next request.
-  const resolveKey = createKeyResolver(config, () => service<Credentials>(ctx, 'credentials'), process.env)
-  const dataDir = resolveDataDir(config.dataDir, process.env, homedir())
+  const registry = createDriverRegistry()
+  const resolveSecrets = createProviderSecretResolver(() => service<Credentials>(ctx, 'credentials'), process.env, registry)
 
-  // The LIVE catalog getter, not the resolved snapshot: a settings save mutates
-  // the volatile reference in place and the next call must observe it.
+  // Live references, not snapshots: a settings save mutates these in place.
+  const readProviders = providersGet(rawConfig)
+  const readDefaultImage = defaultModelGet(rawConfig, 'image')
+  const readDefaultVideo = defaultModelGet(rawConfig, 'video')
   const rawModels = modelsGet(rawConfig)
-  const resolveModels = createModelResolver(rawModels)
-  const modelsCustom = (): boolean => rawModels().length > 0
+  const resolveLegacyModels = createModelResolver(rawModels)
 
-  // The store opens lazily: a storage failure is reported on the first request
-  // instead of preventing the plugin from mounting at all.
+  /** Resolve the provider catalog, cached by reference identity. */
+  let cachedCatalog: Catalog | undefined
+  let cachedProviders: readonly ProviderConfig[] | undefined
+  let cachedLegacyModels: readonly ModelConfig[] | undefined
+  let cachedImage = ''
+  let cachedVideo = ''
+  const catalog = (): Catalog => {
+    const providers = readProviders()
+    const legacyModels = rawModels()
+    const image = readDefaultImage()
+    const video = readDefaultVideo()
+    if (
+      cachedCatalog !== undefined &&
+      providers === cachedProviders &&
+      legacyModels === cachedLegacyModels &&
+      image === cachedImage &&
+      video === cachedVideo
+    ) {
+      return cachedCatalog
+    }
+    cachedCatalog = resolveCatalog({
+      providers,
+      defaultImageModel: image,
+      defaultVideoModel: video,
+      legacy: {
+        baseUrl: config.baseUrl,
+        credentialRef: config.credentialRef,
+        apiKeyEnv: config.apiKeyEnv,
+        models: legacyModels,
+      },
+      registry,
+    })
+    cachedProviders = providers
+    cachedLegacyModels = legacyModels
+    cachedImage = image
+    cachedVideo = video
+    return cachedCatalog
+  }
+
+  const dataDir = resolveDataDir(config.dataDir, process.env, homedir())
   const storeReady = openStore(dataDir, config.historyLimit)
   storeReady.catch((error: unknown) => {
-    ctx.logger?.error?.(`agnes-studio: could not open the generation store: ${error instanceof Error ? error.message : String(error)}`)
+    ctx.logger?.error?.(`media-studio: could not open the generation store: ${error instanceof Error ? error.message : String(error)}`)
   })
 
   const entry = (ctx.fiber as unknown as { entry?: LoaderEntry }).entry
-  const modelSettings = createModelSettings(ctx, entry, () => resolveModels(), modelsCustom)
+
+  const providerSettings = createProviderPort(
+    ctx,
+    entry,
+    registry,
+    readProviders,
+    () => ({ image: readDefaultImage(), video: readDefaultVideo() }),
+    () => ({ baseUrl: config.baseUrl, credentialRef: config.credentialRef, apiKeyEnv: config.apiKeyEnv, models: rawModels() }),
+    resolveSecrets,
+  )
 
   const runtime = createRuntime({
     store: {
-      // Delegate to the opened store; every method awaits the same promise so a
-      // failed open surfaces once, at the first real call.
       list: async () => (await storeReady).list(),
       append: async (generation, bytes, mediaType) => (await storeReady).append(generation, bytes, mediaType),
       remove: async (id) => (await storeReady).remove(id),
@@ -281,8 +434,9 @@ export function apply(ctx: Context, rawConfig: Partial<StudioConfig> = {}): void
       readMedia: async (id) => (await storeReady).readMedia(id),
       mediaPath: async (id) => (await storeReady).mediaPath(id),
     },
-    baseUrl: config.baseUrl,
-    resolveKey,
+    catalog,
+    registry,
+    resolveSecrets,
     imageTimeoutMs: config.imageTimeoutMs,
     videoTimeoutMs: config.videoTimeoutMs,
     pollIntervalMs: config.pollIntervalMs,
@@ -290,52 +444,32 @@ export function apply(ctx: Context, rawConfig: Partial<StudioConfig> = {}): void
     retryAttempts: config.retryAttempts,
     retryBaseDelayMs: config.retryBaseDelayMs,
     retryMaxDelayMs: config.retryMaxDelayMs,
-    models: resolveModels,
-    modelsCustom,
-    modelSettings,
+    providerSettings,
+    modelSettings: createModelSettings(ctx, entry, () => catalog().models, () => catalog().custom),
+    log: (event, fields) => ctx.logger?.debug?.(`media-studio: ${event}`, fields),
   })
 
-  // A missing key is a configuration state the panel explains, not a mount
-  // failure: the plugin must mount so the user can see WHY it cannot generate.
-  void configured(resolveKey).then((ready) => {
-    if (!ready) ctx.logger?.info?.('agnes-studio: no Agnes API key configured yet; the panel will show how to set it.')
+  void runtime.isConfigured().then((ready) => {
+    if (!ready) ctx.logger?.info?.('media-studio: no provider API key configured yet; the panel will show how to set one.')
   })
 
   ctx.effect(() => connection.fetch.register(createExecuteRoute(runtime)), 'skillre-agnes-studio client route')
   ctx.effect(() => connection.fetch.register(createMediaRoute(runtime)), 'skillre-agnes-studio media route')
-
-  // Background jobs belong to this Fiber: stopping or updating the plugin row
-  // must abort them instead of leaving detached fetches running against a
-  // registry nothing can reach any more.
   ctx.effect(() => () => runtime.dispose(), 'skillre-agnes-studio background jobs')
 
-  // The plugin ships its own Settings page, so the schema-derived auto page is
-  // suppressed for this row. The optional child context waits for the settings
-  // service: a headless profile simply never runs it.
+  // This plugin ships its own Settings page, so the schema-derived auto page is
+  // suppressed for this row.
   ctx.inject(['settings'], (settingsCtx: Context) => {
     settingsCtx.effect(
       () =>
-        // The policy is keyed by the FIBER it describes: this plugin row's own
-        // fiber, not the short-lived child created by `ctx.inject`.
-        service<{ configure(input: { auto: boolean }, owner?: unknown): Disposer }>(settingsCtx, 'settings')?.configure(
-          { auto: false },
-          ctx.fiber,
-        ) ?? (() => undefined),
+        service<{ configure(input: { auto: boolean }, owner?: unknown): Disposer }>(settingsCtx, 'settings')?.configure({ auto: false }, ctx.fiber) ??
+        (() => undefined),
       'skillre-agnes-studio settings page policy',
     )
   })
 
   if (config.enableTools) {
     let disposeTools: Disposer = () => undefined
-
-    /**
-     * (Re)register the model tools for the current catalog.
-     *
-     * A volatile catalog change does not remount the Fiber, so the previous
-     * `enum`s would otherwise describe models the user just removed or omit ones
-     * just added. Swapping the registration is cheap and keeps tool calls and
-     * the panel on the same catalog.
-     */
     const syncTools = (): void => {
       disposeTools()
       disposeTools = () => undefined
@@ -344,16 +478,13 @@ export function apply(ctx: Context, rawConfig: Partial<StudioConfig> = {}): void
           ctx,
           runtime,
           () => service<Attachments>(ctx, 'attachments'),
-          () => resolveModels(),
+          () => catalog().models,
+          { legacyAliases: true, providerTools: true },
         )
       } catch (error) {
-        ctx.logger?.error?.(`agnes-studio: failed to register the model tools: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger?.error?.(`media-studio: failed to register the model tools: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-
-    // Wait for the tool registry instead of reading it once: a profile that
-    // mounts tools after this row would otherwise never see the two tools, with
-    // no log line explaining why.
     ctx.inject(['tools'], (toolsCtx: Context) => {
       toolsCtx.effect(
         () => {
@@ -366,19 +497,26 @@ export function apply(ctx: Context, rawConfig: Partial<StudioConfig> = {}): void
         'skillre-agnes-studio model tools',
       )
     })
-
-    // The volatile event is dispatched to THIS Fiber only, so this listener must
-    // live on the plugin's own context, not on the injected child's context.
     ctx.effect(
       () =>
         ctx.on('loader/volatile-update', (paths: readonly (readonly string[])[]) => {
-          // Today only the catalog is volatile, and only that swap needs new
-          // tool schemas; the path check keeps a future volatile field from
-          // re-registering tools it does not affect.
-          if (!paths.some((path) => path[0] === 'models')) return
+          const touched = new Set(['models', 'providers', 'defaultImageModel', 'defaultVideoModel'])
+          if (!paths.some((path) => touched.has(String(path[0])))) return
           syncTools()
         }),
       'skillre-agnes-studio model tool reload',
     )
   }
+
+  // The onboarding manual for provider configuration, registered as a runtime
+  // skill so an Agent already knows the flow before the user explains it.
+  ctx.inject(['skills'], (skillsCtx: Context) => {
+    skillsCtx.effect(
+      () => registerProviderSkill(skillsCtx) ?? (() => undefined),
+      'skillre-agnes-studio provider skill',
+    )
+  })
 }
+
+/** Re-export the live provider catalog type for tests. */
+export type { Catalog }

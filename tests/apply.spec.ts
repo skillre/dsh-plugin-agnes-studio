@@ -41,6 +41,7 @@ function fakeHost(options: { settings?: boolean; tools?: boolean } = {}) {
   const dispositions: Array<() => void> = []
   const configuredPolicies: Array<{ auto: boolean; owner: unknown }> = []
   const errors: string[] = []
+  const skills: Array<{ name: string; content: string }> = []
 
   const services: Record<string, unknown> = {
     connection: {
@@ -51,7 +52,13 @@ function fakeHost(options: { settings?: boolean; tools?: boolean } = {}) {
         },
       },
     },
-    credentials: { resolve: async () => undefined },
+    credentials: { resolve: async () => undefined, describe: async () => ({ configured: false, writable: true }), set: async () => undefined, unset: async () => undefined },
+    skills: {
+      register: (skill: { name: string; content: string }) => {
+        skills.push(skill)
+        return () => undefined
+      },
+    },
   }
   if (options.tools !== false) {
     services['tools'] = {
@@ -93,7 +100,7 @@ function fakeHost(options: { settings?: boolean; tools?: boolean } = {}) {
     fiber: { entry: { id: 'include:skillre-agnes-studio', options: { id: 'skillre-agnes-studio' } } },
     logger: { error: (message: string) => errors.push(message), info: () => undefined },
   }
-  return { ctx: ctx as unknown as Context, tools, routes, listeners, configuredPolicies, errors }
+  return { ctx: ctx as unknown as Context, tools, routes, listeners, configuredPolicies, errors, skills }
 }
 
 describe('host apply', () => {
@@ -101,7 +108,7 @@ describe('host apply', () => {
     const host = fakeHost()
     expect(() => apply(host.ctx, { dataDir })).not.toThrow()
     expect(host.routes).toHaveLength(2)
-    expect(host.tools.map((tool) => tool.name)).toEqual(['agnes_image', 'agnes_video'])
+    expect(host.tools.map((tool) => tool.name)).toEqual(['media_image', 'agnes_image', 'media_video', 'agnes_video', 'media_provider_list', 'media_provider_save', 'media_provider_remove', 'media_provider_test'])
     expect(host.errors).toEqual([])
   })
 
@@ -118,19 +125,28 @@ describe('host apply', () => {
     const host = fakeHost()
     apply(host.ctx, { dataDir })
     const first = [...host.tools]
-    expect(first).toHaveLength(2)
+    expect(first).toHaveLength(8)
 
     const listener = host.listeners.get('loader/volatile-update')
     expect(listener).toBeTypeOf('function')
     // An unrelated volatile path must NOT churn the tool registry.
     listener?.([['historyLimit']] as never)
-    expect(host.tools).toHaveLength(2)
+    expect(host.tools).toHaveLength(8)
     // The model path swaps both tools: the old registrations are disposed and
     // fresh schemas are registered against the current catalog.
     listener?.([['models']] as never)
-    expect(host.tools).toHaveLength(4)
+    expect(host.tools).toHaveLength(16)
     expect(first.every((tool) => tool.disposed)).toBe(true)
-    expect(host.tools.slice(2).map((tool) => tool.name)).toEqual(['agnes_image', 'agnes_video'])
+    expect(host.tools.slice(8).map((tool) => tool.name)).toEqual(['media_image', 'agnes_image', 'media_video', 'agnes_video', 'media_provider_list', 'media_provider_save', 'media_provider_remove', 'media_provider_test'])
+  })
+
+  it('registers the provider onboarding skill', () => {
+    const host = fakeHost()
+    apply(host.ctx, { dataDir })
+    expect(host.skills.map((skill) => skill.name)).toContain('media-provider-setup')
+    const skill = host.skills.find((entry) => entry.name === 'media-provider-setup')
+    expect(skill?.content).toContain('media_provider_save')
+    expect(skill?.content).toContain('ARK_API_KEY')
   })
 
   it('suppresses the schema-derived settings page for this row', () => {
@@ -146,7 +162,7 @@ describe('host apply', () => {
     const host = fakeHost({ settings: false })
     expect(() => apply(host.ctx, { dataDir })).not.toThrow()
     expect(host.configuredPolicies).toHaveLength(0)
-    expect(host.tools).toHaveLength(2)
+    expect(host.tools).toHaveLength(8)
   })
 
   it('leaves no route or tool behind when the row is disposed', () => {
@@ -154,7 +170,7 @@ describe('host apply', () => {
     apply(host.ctx, { dataDir })
     // Effects return disposers; the double only records functions returned by
     // the effect body, which covers the routes and the tools owner.
-    expect(host.tools).toHaveLength(2)
+    expect(host.tools).toHaveLength(8)
     expect(host.tools.every((tool) => !tool.disposed)).toBe(true)
   })
 })

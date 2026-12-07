@@ -108,6 +108,21 @@ type Tab = MediaKind
 /** Which records the gallery shows. */
 type Filter = 'all' | 'image' | 'video'
 
+/** The stable select/submit value of one model: qualified key when available. */
+function modelOption(model: ModelSpec): string {
+  return model.key ?? model.id
+}
+
+/** Find a model by its qualified key, falling back to a raw id for old records. */
+function modelByOption(models: readonly ModelSpec[], option: string): ModelSpec | undefined {
+  return models.find((model) => modelOption(model) === option) ?? models.find((model) => model.id === option)
+}
+
+/** The picker label: provider name first when the catalog spans several. */
+function modelLabel(model: ModelSpec): string {
+  return model.providerLabel === undefined || model.providerLabel === '' ? model.label : `${model.providerLabel} · ${model.label}`
+}
+
 /** The image form draft. */
 interface ImageDraft {
   prompt: string
@@ -142,7 +157,7 @@ function initialImageDraft(models: readonly ModelSpec[] = BUILTIN_MODELS): Image
   const model = defaultModelFor(models, 'image')
   return {
     prompt: '',
-    model: model?.id ?? '',
+    model: model === undefined ? '' : modelOption(model),
     size: preferredOption(model?.sizes ?? [], ['1K']),
     ratio: preferredOption(model?.ratios ?? [], ['1:1']),
     references: [],
@@ -154,7 +169,7 @@ function initialVideoDraft(models: readonly ModelSpec[] = BUILTIN_MODELS): Video
   const model = defaultModelFor(models, 'video')
   return {
     prompt: '',
-    model: model?.id ?? '',
+    model: model === undefined ? '' : modelOption(model),
     mode: preferredOption(model?.modes ?? [], ['text']),
     size: preferredOption(model?.sizes ?? [], ['720P']),
     ratio: preferredOption(model?.ratios ?? [], ['16:9']),
@@ -287,11 +302,11 @@ function imageDraftFrom(generation: Generation, models: readonly ModelSpec[] = B
   const request = generation.request?.kind === 'image' ? generation.request : undefined
   const imageModels = modelsFor(models, 'image')
   const fallback = imageModels[0]
-  const known = imageModels.find((spec) => spec.id === generation.model)
+  const known = imageModels.find((spec) => spec.id === generation.model && (generation.provider === undefined || spec.providerId === generation.provider))
   const spec = imageModels.find((entry) => entry.id === (request?.model ?? generation.model)) ?? known ?? fallback
   return {
     prompt: request?.prompt ?? generation.prompt,
-    model: request?.model ?? known?.id ?? fallback?.id ?? '',
+    model: spec === undefined ? (request?.model ?? generation.model) : modelOption(spec),
     size: request?.size ?? pickOption(spec?.sizes ?? [], paramString(generation, 'size'), preferredOption(spec?.sizes ?? [], ['1K'])),
     ratio: request?.ratio ?? pickOption(spec?.ratios ?? [], paramString(generation, 'ratio'), preferredOption(spec?.ratios ?? [], ['1:1'])),
     references: referenceUrlsFrom(request),
@@ -303,9 +318,9 @@ function videoDraftFrom(generation: Generation, models: readonly ModelSpec[] = B
   const request = generation.request?.kind === 'video' ? generation.request : undefined
   const videoModels = modelsFor(models, 'video')
   const fallback = videoModels[0]
-  const known = videoModels.find((spec) => spec.id === generation.model)
-  const model = request?.model ?? known?.id ?? fallback?.id ?? ''
-  const spec = videoModels.find((entry) => entry.id === model) ?? fallback
+  const known = videoModels.find((spec) => spec.id === generation.model && (generation.provider === undefined || spec.providerId === generation.provider))
+  const spec = (request === undefined ? undefined : videoModels.find((entry) => entry.id === request.model)) ?? known ?? fallback
+  const model = spec === undefined ? (request?.model ?? generation.model) : modelOption(spec)
   const storedSeconds = Number(paramString(generation, 'seconds'))
   const seconds = request?.seconds
     ?? (spec?.seconds.includes(storedSeconds) === true ? storedSeconds : (spec?.seconds[0] ?? 5))
@@ -2704,6 +2719,17 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
     [api, t],
   )
 
+  /**
+   * The catalog this page renders, taken from the Host's live state.
+   *
+   * The shipped table is only the pre-load default: the plugin's models are
+   * configurable in DSH settings, so the panel must never render a compiled-in
+   * list once the Host has answered. An EMPTY array is treated as "not
+   * reported" — the Host normalizes an empty catalog to the shipped one, so a
+   * real answer is never empty, and an older Host omits the field entirely.
+   */
+  const catalog = state !== null && state.models.length > 0 ? state.models : BUILTIN_MODELS
+
   /** Submit the image form. */
   const submitImage = useCallback(() => {
     const prompt = imageDraft.prompt.trim()
@@ -2718,11 +2744,24 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
     // The result being edited goes first: the image-to-image contract treats the
     // input array as "the picture to transform", and this is the one on screen.
     if (refineSeed !== undefined) references.unshift({ kind: 'image', generationId: refineSeed.id })
+    const spec = modelByOption(catalog.filter((model) => model.kind === 'image'), imageDraft.model)
+    if (spec === undefined) {
+      setError({ message: t('form.noModel'), retryable: false })
+      return
+    }
     void run(
-      { kind: 'image', prompt, model: imageDraft.model, size: imageDraft.size, ratio: imageDraft.ratio, references },
+      {
+        kind: 'image',
+        prompt,
+        model: spec.id,
+        ...(spec.providerId === undefined ? {} : { provider: spec.providerId }),
+        size: imageDraft.size,
+        ratio: imageDraft.ratio,
+        references,
+      },
       () => setRefineSource(null),
     )
-  }, [imageDraft, refineSeed, run, t])
+  }, [catalog, imageDraft, refineSeed, run, t])
 
   /** Submit the video form. */
   const submitVideo = useCallback(() => {
@@ -2732,11 +2771,25 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
       return
     }
     const references: MediaReference[] = []
+    let firstFrame: string | undefined
+    let lastFrame: string | undefined
     if (videoDraft.mode === 'keyframe') {
-      if (videoDraft.firstFrame.trim() !== '') references.push({ url: videoDraft.firstFrame.trim(), kind: 'image' })
-      if (videoDraft.lastFrame.trim() !== '') references.push({ url: videoDraft.lastFrame.trim(), kind: 'image' })
-      if (references.length === 0) {
+      // Frames keep their named slots: folding them into `references` loses the
+      // distinction and starts the shot on the wrong picture.
+      firstFrame = videoDraft.firstFrame.trim() === '' ? undefined : videoDraft.firstFrame.trim()
+      lastFrame = videoDraft.lastFrame.trim() === '' ? undefined : videoDraft.lastFrame.trim()
+      if (firstFrame === undefined && lastFrame === undefined) {
         setError({ message: t('form.needKeyframe'), retryable: false })
+        return
+      }
+    }
+    if (videoDraft.mode === 'image') {
+      firstFrame = videoDraft.firstFrame.trim() === '' ? undefined : videoDraft.firstFrame.trim()
+      for (const url of videoDraft.references) {
+        if (url.trim() !== '') references.push({ url: url.trim(), kind: 'image' })
+      }
+      if (firstFrame === undefined && references.length === 0) {
+        setError({ message: t('form.needReference'), retryable: false })
         return
       }
     }
@@ -2750,21 +2803,29 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
       }
     }
     const seed = videoDraft.seed.trim() === '' ? undefined : Number(videoDraft.seed)
+    const spec = modelByOption(catalog.filter((model) => model.kind === 'video'), videoDraft.model)
+    if (spec === undefined) {
+      setError({ message: t('form.noModel'), retryable: false })
+      return
+    }
     void run(
       {
         kind: 'video',
         prompt,
-        model: videoDraft.model,
+        model: spec.id,
+        ...(spec.providerId === undefined ? {} : { provider: spec.providerId }),
         mode: videoDraft.mode,
         size: videoDraft.size,
         ratio: videoDraft.ratio,
         seconds: videoDraft.seconds,
         references,
+        ...(firstFrame === undefined ? {} : { firstFrame }),
+        ...(lastFrame === undefined ? {} : { lastFrame }),
         ...(seed === undefined || !Number.isInteger(seed) ? {} : { seed }),
       },
       () => setRefineSource(null),
     )
-  }, [run, t, videoDraft])
+  }, [catalog, run, t, videoDraft])
 
   const deleteOne = useCallback(
     async (id: string) => {
@@ -2789,22 +2850,12 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
     }
   }, [api, t])
 
-  /**
-   * The catalog this page renders, taken from the Host's live state.
-   *
-   * The shipped table is only the pre-load default: the plugin's models are
-   * configurable in DSH settings, so the panel must never render a compiled-in
-   * list once the Host has answered. An EMPTY array is treated as "not
-   * reported" — the Host normalizes an empty catalog to the shipped one, so a
-   * real answer is never empty, and an older Host omits the field entirely.
-   */
-  const catalog = state !== null && state.models.length > 0 ? state.models : BUILTIN_MODELS
   const imageModels = useMemo(() => modelsFor(catalog, 'image'), [catalog])
   const videoModels = useMemo(() => modelsFor(catalog, 'video'), [catalog])
 
   /** The selected models' specs, which narrow the available controls. */
-  const imageModel = useMemo(() => imageModels.find((model) => model.id === imageDraft.model), [imageModels, imageDraft.model])
-  const videoModel = useMemo(() => videoModels.find((model) => model.id === videoDraft.model), [videoModels, videoDraft.model])
+  const imageModel = useMemo(() => modelByOption(imageModels, imageDraft.model), [imageModels, imageDraft.model])
+  const videoModel = useMemo(() => modelByOption(videoModels, videoDraft.model), [videoModels, videoDraft.model])
 
   /**
    * Keep the drafts legal against the live catalog.
@@ -2817,26 +2868,26 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
   useEffect(() => {
     if (imageModels.length === 0) return
     setImageDraft((draft) => {
-      const spec = imageModels.find((model) => model.id === draft.model) ?? imageModels[0]
+      const spec = modelByOption(imageModels, draft.model) ?? imageModels[0]
       if (spec === undefined) return draft
       const size = spec.sizes.includes(draft.size) ? draft.size : preferredOption(spec.sizes, ['1K'])
       const ratio = spec.ratios.includes(draft.ratio) ? draft.ratio : preferredOption(spec.ratios, ['1:1'])
-      if (spec.id === draft.model && size === draft.size && ratio === draft.ratio) return draft
-      return { ...draft, model: spec.id, size, ratio }
+      if (modelOption(spec) === draft.model && size === draft.size && ratio === draft.ratio) return draft
+      return { ...draft, model: modelOption(spec), size, ratio }
     })
   }, [imageModels])
 
   useEffect(() => {
     if (videoModels.length === 0) return
     setVideoDraft((draft) => {
-      const spec = videoModels.find((model) => model.id === draft.model) ?? videoModels[0]
+      const spec = modelByOption(videoModels, draft.model) ?? videoModels[0]
       if (spec === undefined) return draft
       const size = spec.sizes.includes(draft.size) ? draft.size : preferredOption(spec.sizes, ['720P'])
       const ratio = spec.ratios.includes(draft.ratio) ? draft.ratio : preferredOption(spec.ratios, ['16:9'])
       const mode = spec.modes.includes(draft.mode) ? draft.mode : preferredOption(spec.modes, ['text'])
       const seconds = spec.seconds.includes(draft.seconds) ? draft.seconds : preferredSeconds(spec.seconds, [5])
-      if (spec.id === draft.model && size === draft.size && ratio === draft.ratio && mode === draft.mode && seconds === draft.seconds) return draft
-      return { ...draft, model: spec.id, size, ratio, mode, seconds }
+      if (modelOption(spec) === draft.model && size === draft.size && ratio === draft.ratio && mode === draft.mode && seconds === draft.seconds) return draft
+      return { ...draft, model: modelOption(spec), size, ratio, mode, seconds }
     })
   }, [videoModels])
 
@@ -3166,7 +3217,7 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
                 label={t('form.model')}
                 value={imageDraft.model}
                 disabled={disabled}
-                options={imageModels.map((model) => ({ value: model.id, label: model.label }))}
+                options={imageModels.map((model) => ({ value: modelOption(model), label: modelLabel(model) }))}
                 onChange={(value) => setImageDraft({ ...imageDraft, model: value })}
               />
               {imageModel === undefined ? <span className="agnes__hint agnes__hint--warn">{t('form.noModel')}</span> : <span className="agnes__hint">{imageModel.note}</span>}
@@ -3221,7 +3272,7 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
                 label={t('form.model')}
                 value={videoDraft.model}
                 disabled={disabled}
-                options={videoModels.map((model) => ({ value: model.id, label: model.label }))}
+                options={videoModels.map((model) => ({ value: modelOption(model), label: modelLabel(model) }))}
                 onChange={(value) => setVideoDraft({ ...videoDraft, model: value })}
               />
               {videoModel === undefined ? <span className="agnes__hint agnes__hint--warn">{t('form.noModel')}</span> : <span className="agnes__hint">{videoModel.note}</span>}

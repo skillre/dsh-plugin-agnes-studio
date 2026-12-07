@@ -15,7 +15,75 @@ import { StudioPage, SidebarGlyph, stepIndex, writeComposerCollapsed } from '../
 import { AgnesSettingsPage } from '../src/client/settings.js'
 import { dictFor, NAMESPACE, zh } from '../src/client/text.js'
 import type { ClientApi } from '../src/client/api.js'
-import { BUILTIN_MODELS, type Generation, type MediaKind, type StudioState } from '../src/types.js'
+import {
+  BUILTIN_MODELS,
+  type DriverInfo,
+  type Generation,
+  type MediaKind,
+  type ProviderConfig,
+  type ProviderModelConfig,
+  type ProvidersConfig,
+  type StudioState,
+} from '../src/types.js'
+
+/** The provider fixture the settings page talks to. */
+const PROVIDER_MODELS: ProviderModelConfig[] = BUILTIN_MODELS.map((model) => ({
+  id: model.id,
+  kind: model.kind,
+  label: model.label,
+  note: model.note,
+  sizes: [...model.sizes],
+  ratios: [...model.ratios],
+  modes: [...model.modes],
+  seconds: [...model.seconds],
+  maxImages: model.maxImages,
+  supportsVideoReference: model.supportsVideoReference,
+  supportsAudioReference: model.supportsAudioReference,
+  extra: '',
+}))
+
+const AGNES_DRIVER: DriverInfo = {
+  id: 'agnes',
+  label: 'Agnes AI',
+  kinds: ['image', 'video'],
+  defaultBaseUrl: 'https://apihub.agnes-ai.com/v1',
+  defaultTimeoutMs: 900_000,
+  auth: { defaultKind: 'bearer', supported: ['bearer'], secretRoles: ['apiKey'] },
+  defaultModels: PROVIDER_MODELS,
+}
+
+const PROVIDER_CONFIG: ProviderConfig = {
+  id: 'agnes',
+  label: 'Agnes AI',
+  driver: 'agnes',
+  baseUrl: '',
+  enabled: true,
+  apiKeyEnv: 'AGNES_API_KEY',
+  secretKeyEnv: '',
+  authType: 'auto',
+  headerName: 'Authorization',
+  headerPrefix: '',
+  queryParam: 'key',
+  allowPrivate: false,
+  headers: '',
+  params: '',
+  timeoutMs: 0,
+  models: PROVIDER_MODELS,
+}
+
+const PROVIDERS: ProvidersConfig = {
+  providers: [
+    {
+      config: PROVIDER_CONFIG,
+      models: BUILTIN_MODELS,
+      keys: { apiKey: { configured: true, writable: true, source: 'credential' } },
+    },
+  ],
+  defaults: { image: '', video: '' },
+  drivers: [AGNES_DRIVER],
+  custom: true,
+  writable: true,
+}
 
 /** The catalog the fake Host reports: the shipped one unless a test overrides it. */
 const MODELS = BUILTIN_MODELS
@@ -95,6 +163,10 @@ function fakeApi(state: Partial<StudioState> = {}): {
     clear: async () => full,
     models: async () => ({ models: MODELS, builtin: MODELS, custom: false, writable: true }),
     saveModels: async () => ({ models: MODELS, builtin: MODELS, custom: false, writable: true }),
+    providers: async () => PROVIDERS,
+    saveProviders: async () => PROVIDERS,
+    setProviderKey: async () => PROVIDERS,
+    testProvider: async () => ({ ok: true, checks: [] }),
   }
   return { api, generated, retried, retryAll, optimized }
 }
@@ -182,39 +254,40 @@ describe('configured model catalog', () => {
 })
 
 describe('settings page', () => {
-  it('lists the catalog and saves an edited row through the Host', async () => {
+  it('lists providers and saves an edited provider through the Host', async () => {
     const { api } = fakeApi()
     const saved: unknown[] = []
-    api.saveModels = async (models) => {
-      saved.push(models)
-      return { models: MODELS, builtin: MODELS, custom: true, writable: true }
+    api.saveProviders = async (providers) => {
+      saved.push(providers)
+      return PROVIDERS
     }
     render(createElement(AgnesSettingsPage, { api, t: translate }))
     expect(await screen.findByText(translate('settings.title'))).toBeTruthy()
-    expect(screen.getByText(translate('settings.group.image'))).toBeTruthy()
-    expect(screen.getByText(translate('settings.group.video'))).toBeTruthy()
+    expect(await screen.findByText(translate('settings.defaults.title'))).toBeTruthy()
+    expect(screen.getAllByText('Agnes AI').length).toBeGreaterThan(0)
 
-    // Edit the first model id, then save: the edit must reach the Host as a
-    // complete catalog entry, not as a partial patch.
-    const idInputs = screen.getAllByDisplayValue('agnes-image-2.5-flash')
-    fireEvent.change(idInputs[0]!, { target: { value: 'renamed-image' } })
+    // Edit the display name, then save: the edit must reach the Host as a full
+    // provider configuration, not as a partial patch.
+    const labelInputs = screen.getAllByDisplayValue('Agnes AI')
+    fireEvent.change(labelInputs[0]!, { target: { value: 'My Agnes' } })
     fireEvent.click(screen.getByRole('button', { name: translate('settings.save') }))
     await waitFor(() => expect(saved).toHaveLength(1))
-    const entries = saved[0] as Array<{ id: string }>
-    expect(entries.map((entry) => entry.id)).toContain('renamed-image')
+    const entries = saved[0] as Array<{ id: string; label: string }>
+    expect(entries.map((entry) => entry.id)).toEqual(['agnes'])
+    expect(entries[0]?.label).toBe('My Agnes')
   })
 
-  it('blocks a save with an empty size list before calling the Host', async () => {
+  it('blocks a save with an invalid provider id before calling the Host', async () => {
     const { api } = fakeApi()
     const saved: unknown[] = []
-    api.saveModels = async (models) => {
-      saved.push(models)
-      return { models: MODELS, builtin: MODELS, custom: true, writable: true }
+    api.saveProviders = async (providers) => {
+      saved.push(providers)
+      return PROVIDERS
     }
     render(createElement(AgnesSettingsPage, { api, t: translate }))
     await screen.findByText(translate('settings.title'))
-    const sizesInput = screen.getAllByDisplayValue('1K, 2K, 3K, 4K')[0]!
-    fireEvent.change(sizesInput, { target: { value: '' } })
+    const idInput = await screen.findByDisplayValue('agnes')
+    fireEvent.change(idInput, { target: { value: '1-invalid' } })
     fireEvent.click(screen.getByRole('button', { name: translate('settings.save') }))
     expect(await screen.findByText(translate('settings.invalid'))).toBeTruthy()
     expect(saved).toHaveLength(0)

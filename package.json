@@ -1,7 +1,7 @@
 {
   "name": "@skillre/dsh-plugin-agnes-studio",
   "version": "0.8.0",
-  "description": "Agnes AI 免费生图与生视频工作台：侧栏看板、可调参数的图片/视频生成，以及会话内可调用的 DSH 工具",
+  "description": "多媒体工作室：可配置多家图像/视频供应商（Agnes、火山方舟、阿里百炼、OpenAI、可灵）的 DSH 插件；侧栏调参生成，会话内 media_image / media_video 工具，供应商配置可由 Agent 对话完成",
   "icon": "./icon.svg",
   "type": "module",
   "license": "MIT",
@@ -56,6 +56,8 @@
     "dsh-plugin",
     "cordis",
     "agnes",
+    "media-studio",
+    "provider",
     "image-generation",
     "video-generation",
     "生图",

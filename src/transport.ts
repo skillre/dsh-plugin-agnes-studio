@@ -15,7 +15,16 @@
 
 import { z } from 'zod'
 import { StudioError } from './errors.js'
-import { ENDPOINT, MAX_CONFIGURED_MODELS, MAX_MODEL_IMAGES, MEDIA_PATH, mediaIdFrom } from './types.js'
+import {
+  ENDPOINT,
+  MAX_CONFIGURED_MODELS,
+  MAX_MODEL_IMAGES,
+  MAX_MODELS_PER_PROVIDER,
+  MAX_PROVIDERS,
+  MEDIA_PATH,
+  PROVIDER_AUTH_KINDS,
+  mediaIdFrom,
+} from './types.js'
 import type { StudioRequest, StudioResult } from './types.js'
 import type { StudioRuntime } from './runtime.js'
 
@@ -68,6 +77,7 @@ const imageRequestSchema = z
     kind: z.literal('image'),
     prompt: z.string().min(1).max(4000),
     model: z.string().min(1).max(120),
+    provider: z.string().min(1).max(32).optional(),
     // Sizes and ratios are configurable per model, so the fence only checks that
     // a value exists; agnes.validateRequest refuses one the catalog does not
     // declare, with the accepted set in the message.
@@ -82,6 +92,7 @@ const videoRequestSchema = z
     kind: z.literal('video'),
     prompt: z.string().min(1).max(4000),
     model: z.string().min(1).max(120),
+    provider: z.string().min(1).max(32).optional(),
     mode: z.string().min(1).max(64),
     size: z.string().min(1).max(64),
     ratio: z.string().min(1).max(64),
@@ -108,6 +119,44 @@ const modelConfigSchema = z
   })
   .strict()
 
+const providerModelSchema = z
+  .object({
+    id: z.string().min(1).max(160),
+    kind: z.enum(['image', 'video']),
+    label: z.string().max(200),
+    note: z.string().max(2000),
+    sizes: z.array(z.string().min(1).max(80)).max(32),
+    ratios: z.array(z.string().min(1).max(64)).max(32),
+    modes: z.array(z.string().min(1).max(64)).max(16),
+    seconds: z.array(z.number().int().min(1).max(60)).max(60),
+    maxImages: z.number().int().min(0).max(MAX_MODEL_IMAGES),
+    supportsVideoReference: z.boolean(),
+    supportsAudioReference: z.boolean(),
+    extra: z.string().max(4000),
+  })
+  .strict()
+
+const providerSchema = z
+  .object({
+    id: z.string().min(1).max(32),
+    label: z.string().max(120),
+    driver: z.string().min(1).max(32),
+    baseUrl: z.string().max(2000),
+    enabled: z.boolean(),
+    apiKeyEnv: z.string().max(120),
+    secretKeyEnv: z.string().max(120),
+    authType: z.enum(PROVIDER_AUTH_KINDS as unknown as [string, ...string[]]),
+    headerName: z.string().max(120),
+    headerPrefix: z.string().max(64),
+    queryParam: z.string().max(120),
+    allowPrivate: z.boolean(),
+    headers: z.string().max(4000),
+    params: z.string().max(4000),
+    timeoutMs: z.number().int().min(0).max(3_600_000),
+    models: z.array(providerModelSchema).max(MAX_MODELS_PER_PROVIDER),
+  })
+  .strict()
+
 const requestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('state'), probeModels: z.boolean().optional() }).strict(),
   z.object({ action: z.literal('start'), request: z.union([imageRequestSchema, videoRequestSchema]), retryOf: z.string().min(1).max(128).optional() }).strict(),
@@ -125,6 +174,17 @@ const requestSchema = z.discriminatedUnion('action', [
   // An empty array is accepted so a page that removed every row behaves like
   // Reset instead of failing a save with a schema message the user cannot act on.
   z.object({ action: z.literal('saveModels'), models: z.array(modelConfigSchema).max(MAX_CONFIGURED_MODELS).nullable() }).strict(),
+  z.object({ action: z.literal('providers') }).strict(),
+  z
+    .object({
+      action: z.literal('saveProviders'),
+      providers: z.array(providerSchema).max(MAX_PROVIDERS),
+      defaultImageModel: z.string().max(200).optional(),
+      defaultVideoModel: z.string().max(200).optional(),
+    })
+    .strict(),
+  z.object({ action: z.literal('setProviderKey'), id: z.string().min(1).max(32), role: z.enum(['apiKey', 'secretKey']), value: z.string().max(4096).nullable() }).strict(),
+  z.object({ action: z.literal('testProvider'), id: z.string().min(1).max(32), live: z.boolean().optional() }).strict(),
 ])
 
 /** A JSON response with no-store caching; state is always live. */
@@ -199,6 +259,24 @@ async function dispatch(runtime: StudioRuntime, request: StudioRequest, signal: 
     case 'saveModels': {
       const models = await runtime.saveModels(request.models)
       return { state: await runtime.state(), models }
+    }
+    case 'providers': {
+      return { state: await runtime.state(), providers: await runtime.providersConfig() }
+    }
+    case 'saveProviders': {
+      const providers = await runtime.saveProviders(request.providers, {
+        ...(request.defaultImageModel === undefined ? {} : { image: request.defaultImageModel }),
+        ...(request.defaultVideoModel === undefined ? {} : { video: request.defaultVideoModel }),
+      })
+      return { state: await runtime.state(), providers }
+    }
+    case 'setProviderKey': {
+      const providers = await runtime.setProviderKey(request.id, request.role, request.value)
+      return { state: await runtime.state(), providers }
+    }
+    case 'testProvider': {
+      const test = await runtime.testProvider(request.id, request.live === true ? { live: true } : {})
+      return { state: await runtime.state(), test }
     }
   }
 }

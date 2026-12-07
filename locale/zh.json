@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Agnes 工作室",
-    "description": "用 Agnes 免费模型生成图片和视频：侧栏看板里调参数出图出片，会话里直接调用 agnes_image 与 agnes_video 工具；模型目录可在 DSH 设置里配置。",
+    "title": "多媒体工作室",
+    "description": "通用多媒体工作室：在 DSH 设置里接入任意图像/视频供应商（Agnes、火山方舟、阿里百炼、OpenAI、可灵），侧栏调参出图出片，会话里用 media_image / media_video 生成，供应商与模型也能由 Agent 通过对话配置。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

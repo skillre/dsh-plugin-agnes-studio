@@ -25,7 +25,17 @@
  */
 
 import Schema from '@deepseek-ai/schemastery'
-import { BUILTIN_MODELS, MAX_CONFIGURED_MODELS, MAX_MODEL_IMAGES, type ModelConfig, type ModelSpec, normalizeModels } from './types.js'
+import {
+  BUILTIN_MODELS,
+  MAX_CONFIGURED_MODELS,
+  MAX_MODEL_IMAGES,
+  MAX_MODELS_PER_PROVIDER,
+  MAX_PROVIDERS,
+  type ModelConfig,
+  type ModelSpec,
+  type ProviderConfig,
+  normalizeModels,
+} from './types.js'
 
 /** Effective plugin configuration after schema resolution. */
 export interface StudioConfig {
@@ -47,7 +57,7 @@ export interface StudioConfig {
   /** Register the `agnes_image` and `agnes_video` model tools. */
   enableTools: boolean
   /**
-   * The user-configured model catalog.
+   * The user-configured model catalog (legacy single-vendor field).
    *
    * Resolved here as a plain array for tests and for one-shot reads; the LIVE
    * reference inside a running plugin is read through {@link modelsGet}, because
@@ -57,6 +67,18 @@ export interface StudioConfig {
    * Empty means "use {@link BUILTIN_MODELS}".
    */
   models: readonly ModelConfig[]
+  /**
+   * The multi-provider configuration.
+   *
+   * Empty means "synthesize one built-in `agnes` provider from the legacy fields"
+   * so an upgraded profile keeps working with no migration step. Read live via
+   * {@link providersGet}.
+   */
+  providers: readonly ProviderConfig[]
+  /** Qualified (`provider/model`) default for images; empty means the first one. */
+  defaultImageModel: string
+  /** Qualified (`provider/model`) default for videos; empty means the first one. */
+  defaultVideoModel: string
   /** How many generations to keep; older ones are evicted. */
   historyLimit: number
   /** Image generation timeout in milliseconds. */
@@ -98,6 +120,62 @@ export const ModelConfigSchema = Schema.object({
 })
 
 /**
+ * One provider-scoped model entry as the settings form edits it.
+ *
+ * Mirrors {@link ModelConfigSchema} and adds `extra`: request fields the driver
+ * merges verbatim (quality, watermark, negative_prompt, fps, …), stored as JSON
+ * text so both the form and a hand-written YAML row stay simple.
+ */
+export const ProviderModelSchema = Schema.object({
+  id: Schema.string().required(),
+  kind: Schema.union([Schema.const('image'), Schema.const('video')]).default('image'),
+  label: Schema.string().default(''),
+  note: Schema.string().default(''),
+  sizes: Schema.array(Schema.string()).default([]),
+  ratios: Schema.array(Schema.string()).default([]),
+  modes: Schema.array(Schema.string()).default([]),
+  seconds: Schema.array(Schema.number()).default([]),
+  maxImages: Schema.number().min(0).max(MAX_MODEL_IMAGES).step(1).default(8),
+  supportsVideoReference: Schema.boolean().default(false),
+  supportsAudioReference: Schema.boolean().default(false),
+  extra: Schema.string().default(''),
+})
+
+/**
+ * One configured provider.
+ *
+ * Secrets are REFERENCES, never values: `apiKeyEnv`/`secretKeyEnv` name entries in
+ * the DSH credentials service (which also falls back to the process environment).
+ * That keeps `cordis.patch.yml` free of secrets and makes a rotated key reach the
+ * next request without a config edit.
+ */
+export const ProviderSchema = Schema.object({
+  id: Schema.string().required(),
+  label: Schema.string().default(''),
+  driver: Schema.string().default('agnes'),
+  baseUrl: Schema.string().default(''),
+  enabled: Schema.boolean().default(true),
+  apiKeyEnv: Schema.string().default(''),
+  secretKeyEnv: Schema.string().default(''),
+  authType: Schema.union([
+    Schema.const('auto'),
+    Schema.const('bearer'),
+    Schema.const('header'),
+    Schema.const('query'),
+    Schema.const('jwt-hmac'),
+    Schema.const('none'),
+  ]).default('auto'),
+  headerName: Schema.string().default('Authorization'),
+  headerPrefix: Schema.string().default(''),
+  queryParam: Schema.string().default('key'),
+  allowPrivate: Schema.boolean().default(false),
+  headers: Schema.string().default(''),
+  params: Schema.string().default(''),
+  timeoutMs: Schema.number().min(0).max(3_600_000).step(1000).default(0),
+  models: Schema.array(ProviderModelSchema).max(MAX_MODELS_PER_PROVIDER).default([]),
+})
+
+/**
  * The schema DSH resolves a `skillre-agnes-studio` row's config through.
  *
  * The cast states the one intentionally invisible detail: `models` resolves to a
@@ -112,6 +190,12 @@ export const Config = Schema.object({
   enableTools: Schema.boolean().default(true),
   // `.volatile()` is the whole live-settings mechanism; see the module comment.
   models: Schema.array(ModelConfigSchema).max(MAX_CONFIGURED_MODELS).default([]).volatile(),
+  // Providers are VOLATILE for the same reason as `models`: saving from the
+  // Settings page must apply to the running Fiber without a remount, so an
+  // in-flight generation is never aborted by a configuration edit.
+  providers: Schema.array(ProviderSchema).max(MAX_PROVIDERS).default([]).volatile(),
+  defaultImageModel: Schema.string().default('').volatile(),
+  defaultVideoModel: Schema.string().default('').volatile(),
   historyLimit: Schema.number().min(10).max(1000).step(1).default(200),
   imageTimeoutMs: Schema.number().min(10_000).max(600_000).step(1000).default(360_000),
   videoTimeoutMs: Schema.number().min(30_000).max(1_800_000).step(1000).default(900_000),
@@ -137,6 +221,18 @@ function readModelInputs(value: unknown): readonly ModelConfig[] {
   return Array.isArray(raw) ? (raw as readonly ModelConfig[]) : []
 }
 
+/** Read the plain provider array out of a resolved (possibly volatile) config. */
+function readProviderInputs(value: unknown): readonly ProviderConfig[] {
+  const raw = isVolatileLike<readonly ProviderConfig[] | undefined>(value) ? value.get() : value
+  return Array.isArray(raw) ? (raw as readonly ProviderConfig[]) : []
+}
+
+/** Read one volatile string, tolerating a loader reference or a plain value. */
+function readVolatileString(value: unknown): string {
+  const raw = isVolatileLike<string | undefined>(value) ? value.get() : value
+  return typeof raw === 'string' ? raw : ''
+}
+
 /** Resolve raw row config, keeping the declared defaults authoritative. */
 export function resolveConfig(raw: unknown = {}): StudioConfig {
   // The Loader hands `apply` an ALREADY-resolved config, where `models` is a
@@ -146,6 +242,9 @@ export function resolveConfig(raw: unknown = {}): StudioConfig {
   // `modelsGet` when it needs live updates.
   const input: Record<string, unknown> = { ...(raw as Record<string, unknown>) }
   input['models'] = readModelInputs(input['models'])
+  input['providers'] = readProviderInputs(input['providers'])
+  input['defaultImageModel'] = readVolatileString(input['defaultImageModel'])
+  input['defaultVideoModel'] = readVolatileString(input['defaultVideoModel'])
   // Schemastery fills every declared default, so the resolved value always
   // carries the full shape; the cast states that instead of re-declaring it.
   const resolved = Config(input as unknown as StudioConfig) as unknown as StudioConfig & { models: unknown }
@@ -153,6 +252,9 @@ export function resolveConfig(raw: unknown = {}): StudioConfig {
     ...resolved,
     baseUrl: resolved.baseUrl.replace(/\/+$/, ''),
     models: readModelInputs(resolved.models),
+    providers: readProviderInputs(resolved.providers),
+    defaultImageModel: readVolatileString(resolved.defaultImageModel),
+    defaultVideoModel: readVolatileString(resolved.defaultVideoModel),
   }
 }
 
@@ -175,6 +277,23 @@ export function modelsGet(raw: unknown): () => readonly ModelConfig[] {
   }
   const plain = Array.isArray(value) ? (value as readonly ModelConfig[]) : []
   return () => plain
+}
+
+/** Read the LIVE provider list getter for one resolved config. */
+export function providersGet(raw: unknown): () => readonly ProviderConfig[] {
+  const value = (raw as Record<string, unknown> | null | undefined)?.['providers']
+  if (isVolatileLike<readonly ProviderConfig[] | undefined>(value)) {
+    return () => readProviderInputs(value)
+  }
+  return () => readProviderInputs(value)
+}
+
+/** Read one LIVE default-model getter (`image` or `video`) for a resolved config. */
+export function defaultModelGet(raw: unknown, kind: 'image' | 'video'): () => string {
+  const key = kind === 'image' ? 'defaultImageModel' : 'defaultVideoModel'
+  const value = (raw as Record<string, unknown> | null | undefined)?.[key]
+  if (isVolatileLike<string | undefined>(value)) return () => readVolatileString(value)
+  return () => readVolatileString(value)
 }
 
 /** Build a cached normalizer over one live catalog getter. */

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.9.0
+
+### Minor Changes
+
+- **升级为通用多媒体工作室**：新增 `Provider`（供应商）→ `Driver`（协议适配）→ `Model`（模型）三层。
+  Runtime 只发归一化请求，驱动独占各家的 URL、认证、字段、轮询与解析；首批内置 `agnes`、`ark`
+  （火山方舟）、`dashscope`（阿里云百炼）、`openai`、`kling`（可灵）五个驱动。
+- **DSH 设置页重做**：`设置 → 多媒体工作室` 里可以增删/停用供应商，配置驱动、baseUrl、超时、
+  认证覆盖、静态请求头与驱动参数；每个供应商单独维护模型清单（尺寸/比例/模式/时长/参考图/
+  额外请求字段 JSON）；可设图片/视频默认模型；支持本地测试与在线测试。保存仍然立即生效、不重启插件。
+- **密钥模型**：供应商只存**凭据引用名**（如 `ARK_API_KEY`），密钥值写入 DSH 凭据服务，支持环境变量
+  回退、轮换即时生效；设置页与工具只显示 `configured / source / masked`，配置文件与工具结果都不含密钥。
+- **Agent 可通过对话配置**：新增 `media_provider_list` / `media_provider_save` /
+  `media_provider_remove` / `media_provider_test` 四个工具，并注册运行时技能
+  `media-provider-setup` 作为操作手册；生成的 `media_image` / `media_video` 使用
+  `provider/model` 限定名。
+- **兼容 0.8.x**：旧 `baseUrl/credentialRef/apiKeyEnv/models` 在 `providers` 为空时自动合成内置
+  Agnes 供应商；旧记录按 `agnes` 展示与重试；`agnes_image` / `agnes_video` 保留为兼容别名；
+  旧 `models/saveModels` RPC 继续可用。
+- **工作室页**：模型下拉按供应商分组显示（`供应商 · 模型`），提交时带上 `provider`；视频
+  `keyframe` 模式改用命名的首/尾帧字段，图生视频支持从已保存记录取参考图。
+- 新增测试：供应商配置/目录解析/校验、设置端口、Agent 工具、安全辅助（脱敏、地址校验、状态映射）、
+  四个新驱动的契约测试；总计 327 个测试。
+
 ## 0.8.0
 
 ### Minor Changes
