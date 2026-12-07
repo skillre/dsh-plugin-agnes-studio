@@ -21,10 +21,15 @@ import {
   normalizeHostname,
   parsePollResponse,
   sniffMediaType,
-  validateRequest,
+  validateRequest as validateRequestWithModels,
 } from '../src/agnes.js'
 import { StudioError, extractDetail, fromUpstreamStatus } from '../src/errors.js'
-import type { ImageRequest, VideoRequest } from '../src/types.js'
+import { BUILTIN_MODELS, type GenerationRequest, type ImageRequest, type ModelSpec, type VideoRequest } from '../src/types.js'
+
+/** Validate against the shipped catalog, which is the default deployment. */
+function validateRequest(request: GenerationRequest, models: readonly ModelSpec[] = BUILTIN_MODELS): ModelSpec {
+  return validateRequestWithModels(request, models)
+}
 
 /** A 1x1 transparent PNG, the smallest valid image for the fake upstream. */
 const PNG_BYTES = new Uint8Array([
@@ -441,6 +446,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 1000,
       pollIntervalMs: 1,
@@ -464,6 +470,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-secret',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 1000,
       pollIntervalMs: 1,
@@ -485,6 +492,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 10_000,
       pollIntervalMs: 1,
@@ -513,6 +521,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 10_000,
       pollIntervalMs: 1,
@@ -534,6 +543,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 10_000,
       pollIntervalMs: 1,
@@ -554,6 +564,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 0,
       pollIntervalMs: 1,
@@ -571,6 +582,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 1000,
       pollIntervalMs: 1,
@@ -590,6 +602,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 1000,
       pollIntervalMs: 1,
@@ -611,6 +624,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 1000,
       pollIntervalMs: 1,
@@ -629,6 +643,7 @@ describe('client transport', () => {
     const client = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 1000,
       pollIntervalMs: 1,
@@ -643,6 +658,7 @@ describe('client transport', () => {
     const ok = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 1000,
       pollIntervalMs: 1,
@@ -654,6 +670,7 @@ describe('client transport', () => {
     const broken = createClient({
       baseUrl: 'https://apihub.agnes-ai.com/v1',
       resolveKey: async () => 'sk-test',
+      models: () => BUILTIN_MODELS,
       imageTimeoutMs: 1000,
       videoTimeoutMs: 1000,
       pollIntervalMs: 1,

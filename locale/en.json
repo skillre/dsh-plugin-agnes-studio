@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Agnes Studio",
-    "description": "Generate images and video with Agnes' free models, from a sidebar panel or the agnes_image / agnes_video session tools.",
+    "description": "Generate images and video with Agnes' free models from a sidebar panel or the agnes_image / agnes_video session tools, with a configurable model catalog in DSH Settings.",
     "detail": "docs/DETAIL.md"
   }
 }

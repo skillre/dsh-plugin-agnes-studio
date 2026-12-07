@@ -12,11 +12,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openStore, isStoreId, newGenerationId } from '../src/store.js'
-import { createRuntime, defaultRequest } from '../src/runtime.js'
+import { createRuntime, defaultRequest as defaultRequestWithModels } from '../src/runtime.js'
 import { StudioError } from '../src/errors.js'
 import type { AgnesClient, ClientDeps } from '../src/agnes.js'
 import { createExecuteRoute, createMediaRoute, parseRange, EXECUTE_PATH } from '../src/transport.js'
 import {
+  BUILTIN_MODELS,
   MEDIA_PATH,
   mediaIdFrom,
   mediaPathFor,
@@ -25,6 +26,11 @@ import {
   type ImageRequest,
   type VideoRequest,
 } from '../src/types.js'
+
+/** Build a default request against the shipped catalog. */
+function defaultRequest(kind: 'image' | 'video', prompt: string): GenerationRequest {
+  return defaultRequestWithModels(kind, prompt, BUILTIN_MODELS)
+}
 
 /** A small PNG stand-in; the store never parses it. */
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02])
@@ -120,6 +126,7 @@ async function runtimeWith(
     videoTimeoutMs: 1000,
     pollIntervalMs: 1,
     maxMediaBytes: 1024 * 1024,
+    models: () => BUILTIN_MODELS,
     ...(options.retryAttempts === undefined ? {} : { retryAttempts: options.retryAttempts }),
     ...(options.retryBaseDelayMs === undefined ? {} : { retryBaseDelayMs: options.retryBaseDelayMs }),
     ...(options.retryMaxDelayMs === undefined ? {} : { retryMaxDelayMs: options.retryMaxDelayMs }),
@@ -206,13 +213,16 @@ describe('store', () => {
   it('survives a corrupt index instead of failing every request', async () => {
     const store = await openStore(dataDir, 5)
     await store.append(record(), PNG, 'image/png')
-    // Corrupt the index the way a truncated write would.
+    // Corrupt the index the way a truncated write would, then reopen: a running
+    // handle caches the parsed index (that cache is what makes gallery media
+    // cheap), so the resilience this asserts is "a NEW mount does not brick".
     const { writeFile } = await import('node:fs/promises')
     await writeFile(join(dataDir, 'index.json'), '{ not json', 'utf8')
-    expect(await store.list()).toEqual([])
+    const reopened = await openStore(dataDir, 5)
+    expect(await reopened.list()).toEqual([])
     // The store stays usable afterwards.
-    const next = await store.append(record(), PNG, 'image/png')
-    expect((await store.list()).map((entry) => entry.id)).toEqual([next.id])
+    const next = await reopened.append(record(), PNG, 'image/png')
+    expect((await reopened.list()).map((entry) => entry.id)).toEqual([next.id])
   })
 
   it('only hands image paths to the tool layer, never a video path', async () => {
@@ -989,7 +999,7 @@ describe('request defaults', () => {
     const { validateRequest } = await import('../src/agnes.js')
     const image = defaultRequest('image', 'x') as GenerationRequest
     const video = defaultRequest('video', 'x') as GenerationRequest
-    expect(() => validateRequest(image)).not.toThrow()
-    expect(() => validateRequest(video)).not.toThrow()
+    expect(() => validateRequest(image, BUILTIN_MODELS)).not.toThrow()
+    expect(() => validateRequest(video, BUILTIN_MODELS)).not.toThrow()
   })
 })

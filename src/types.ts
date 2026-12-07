@@ -16,29 +16,38 @@
 /** Model family: the two capabilities this plugin exposes. */
 export type MediaKind = 'image' | 'video'
 
-/** Output-resolution tier accepted by the image models. */
-export const IMAGE_SIZES = ['1K', '2K', '3K', '4K'] as const
-export type ImageSize = (typeof IMAGE_SIZES)[number]
+/**
+ * Parameter value types are open strings/numbers, not closed unions.
+ *
+ * The model catalog is user-configurable (see {@link ModelConfig}), so a size,
+ * ratio, mode or duration is only "known" once the active model list is read.
+ * The exported constants below are the SHIPPED defaults; the Host validates a
+ * request against the model list that is live at call time.
+ */
+export type ImageSize = string
+export type ImageRatio = string
+export type VideoRatio = string
+export type VideoSize = string
+export type VideoMode = string
+export type VideoSeconds = number
 
-/** Aspect ratios accepted by the image models. */
-export const IMAGE_RATIOS = ['1:1', '3:4', '4:3', '16:9', '9:16', '2:3', '3:2', '21:9'] as const
-export type ImageRatio = (typeof IMAGE_RATIOS)[number]
+/** Output-resolution tiers shipped by the image models. */
+export const IMAGE_SIZES: readonly string[] = ['1K', '2K', '3K', '4K']
 
-/** Aspect ratios accepted by the video models. */
-export const VIDEO_RATIOS = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'] as const
-export type VideoRatio = (typeof VIDEO_RATIOS)[number]
+/** Aspect ratios shipped by the image models. */
+export const IMAGE_RATIOS: readonly string[] = ['1:1', '3:4', '4:3', '16:9', '9:16', '2:3', '3:2', '21:9']
 
-/** Resolution tiers accepted by `agnes-video-2.5` (Flash is fixed to 720P). */
-export const VIDEO_SIZES = ['720P', '1080P', '1K', '2K'] as const
-export type VideoSize = (typeof VIDEO_SIZES)[number]
+/** Aspect ratios shipped by the video models. */
+export const VIDEO_RATIOS: readonly string[] = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16']
+
+/** Resolution tiers shipped by `agnes-video-2.5` (Flash is fixed to 720P). */
+export const VIDEO_SIZES: readonly string[] = ['720P', '1080P', '1K', '2K']
 
 /** Video generation modes; each one accepts a different media set. */
-export const VIDEO_MODES = ['text', 'keyframe', 'reference'] as const
-export type VideoMode = (typeof VIDEO_MODES)[number]
+export const VIDEO_MODES: readonly string[] = ['text', 'keyframe', 'reference']
 
 /** Allowed output durations, in seconds (the API takes these as strings). */
-export const VIDEO_SECONDS = [4, 5, 6, 7, 8, 9, 10, 11, 12] as const
-export type VideoSeconds = (typeof VIDEO_SECONDS)[number]
+export const VIDEO_SECONDS: readonly number[] = [4, 5, 6, 7, 8, 9, 10, 11, 12]
 
 /** One model's declared capabilities, used by both halves. */
 export interface ModelSpec {
@@ -67,7 +76,7 @@ export interface ModelSpec {
 }
 
 /**
- * The shipped model matrix.
+ * The shipped model matrix, used when the user has not configured a custom list.
  *
  * Image: 2.0 / 2.1 / 2.5 Flash share one integration contract (tier `size` plus
  * `ratio`, or a legacy exact `WxH`); 2.5 is the strongest and the default.
@@ -75,7 +84,7 @@ export interface ModelSpec {
  * reference video; 2.5 Flash is fixed to 720P with up to 5 images and 3 audios
  * and refuses reference videos. Verified against the live API on 2026-11-11.
  */
-export const MODELS: readonly ModelSpec[] = [
+export const BUILTIN_MODELS: readonly ModelSpec[] = [
   {
     id: 'agnes-image-2.5-flash',
     kind: 'image',
@@ -143,22 +152,202 @@ export const MODELS: readonly ModelSpec[] = [
   },
 ] as const
 
-/** Models for one capability, in dashboard order. */
-export function modelsFor(kind: MediaKind): readonly ModelSpec[] {
-  return MODELS.filter((model) => model.kind === kind)
+/**
+ * One model entry as the user writes it in DSH settings.
+ *
+ * This is the wire/config shape: every field is required so a saved list is
+ * self-describing, while the Config schema fills defaults for a hand-written
+ * `cordis.patch.yml` row that only names `id` and `kind`.
+ *
+ * The empty catalog (`[]`) means "use {@link BUILTIN_MODELS}". That sentinel is
+ * what makes Reset a single, lossless write instead of a copy of today's
+ * defaults that would silently freeze on an upgrade.
+ */
+export interface ModelConfig {
+  /** Exact model id sent to the API. */
+  readonly id: string
+  readonly kind: MediaKind
+  readonly label: string
+  readonly note: string
+  readonly sizes: readonly string[]
+  readonly ratios: readonly string[]
+  readonly modes: readonly string[]
+  readonly seconds: readonly number[]
+  readonly maxImages: number
+  readonly supportsVideoReference: boolean
+  readonly supportsAudioReference: boolean
 }
 
-/** Look one model up by its exact id. */
-export function findModel(id: string): ModelSpec | undefined {
-  return MODELS.find((model) => model.id === id)
+/** Upper bound on a configured catalog; a settings page typo must not explode the UI. */
+export const MAX_CONFIGURED_MODELS = 50
+
+/** The largest reference-image count any model may declare. */
+export const MAX_MODEL_IMAGES = 12
+
+/** De-duplicate a list of strings, dropping blanks and preserving order. */
+function uniqueStrings(values: readonly unknown[] | undefined): string[] {
+  if (!Array.isArray(values)) return []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const value of values) {
+    if (typeof value !== 'string') continue
+    const trimmed = value.trim()
+    if (trimmed === '' || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
 }
 
-/** The default model for a capability (the first, i.e. the newest). */
-export function defaultModelFor(kind: MediaKind): ModelSpec {
-  const model = modelsFor(kind)[0]
-  if (!model) throw new Error(`no model registered for ${kind}`)
-  return model
+/** De-duplicate a list of integer seconds, dropping non-positive/non-integer entries. */
+function uniqueSeconds(values: readonly unknown[] | undefined): number[] {
+  if (!Array.isArray(values)) return []
+  const seen = new Set<number>()
+  const result: number[] = []
+  for (const value of values) {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 60) continue
+    if (seen.has(value)) continue
+    seen.add(value)
+    result.push(value)
+  }
+  return result.sort((a, b) => a - b)
 }
+
+/** Default capability fields for one kind, used to fill an incomplete entry. */
+function capabilityDefaults(kind: MediaKind): Pick<ModelSpec, 'sizes' | 'ratios' | 'modes' | 'seconds' | 'maxImages' | 'supportsVideoReference' | 'supportsAudioReference'> {
+  return kind === 'image'
+    ? {
+        sizes: IMAGE_SIZES,
+        ratios: IMAGE_RATIOS,
+        modes: [],
+        seconds: [],
+        maxImages: 8,
+        supportsVideoReference: false,
+        supportsAudioReference: false,
+      }
+    : {
+        sizes: VIDEO_SIZES,
+        ratios: VIDEO_RATIOS,
+        modes: VIDEO_MODES,
+        seconds: VIDEO_SECONDS,
+        maxImages: 8,
+        supportsVideoReference: true,
+        supportsAudioReference: true,
+      }
+}
+
+/**
+ * Turn a user-configured catalog into the model specs the plugin runs on.
+ *
+ * The Config schema already rejects malformed input (missing id, unknown kind),
+ * but a catalog can still be *semantically* incomplete — a video entry with no
+ * duration, an empty size list — and that must not reach the API as an
+ * unbounded request. Missing capability fields therefore fall back to the kind's
+ * shipped defaults, an empty list means "shipped models", and duplicate ids keep
+ * the first occurrence.
+ *
+ * Never throws: a runtime read of a config that validated earlier must not be
+ * able to brick a request path. Callers that save user input validate it first
+ * with {@link modelConfigToSpecs} and reject the invalid entry with a message.
+ */
+export function normalizeModels(input: readonly Partial<ModelConfig>[] | null | undefined): readonly ModelSpec[] {
+  if (!Array.isArray(input) || input.length === 0) return BUILTIN_MODELS
+  const seen = new Set<string>()
+  const models: ModelSpec[] = []
+  for (const entry of input.slice(0, MAX_CONFIGURED_MODELS)) {
+    if (entry === null || typeof entry !== 'object') continue
+    const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+    const kind = entry.kind === 'video' ? 'video' : entry.kind === 'image' ? 'image' : undefined
+    if (id === '' || kind === undefined || seen.has(id)) continue
+    seen.add(id)
+    const defaults = capabilityDefaults(kind)
+    const sizes = uniqueStrings(entry.sizes)
+    const ratios = uniqueStrings(entry.ratios)
+    const modes = kind === 'video' ? uniqueStrings(entry.modes) : []
+    const seconds = kind === 'video' ? uniqueSeconds(entry.seconds) : []
+    const maxImages = typeof entry.maxImages === 'number' && Number.isFinite(entry.maxImages)
+      ? Math.min(MAX_MODEL_IMAGES, Math.max(0, Math.floor(entry.maxImages)))
+      : defaults.maxImages
+    models.push({
+      id,
+      kind,
+      label: typeof entry.label === 'string' && entry.label.trim() !== '' ? entry.label.trim() : id,
+      note: typeof entry.note === 'string' ? entry.note.trim() : '',
+      sizes: sizes.length > 0 ? sizes : defaults.sizes,
+      ratios: ratios.length > 0 ? ratios : defaults.ratios,
+      modes: kind === 'video' ? (modes.length > 0 ? modes : defaults.modes) : [],
+      seconds: kind === 'video' ? (seconds.length > 0 ? seconds : defaults.seconds) : [],
+      maxImages,
+      supportsVideoReference: kind === 'video' ? (entry.supportsVideoReference ?? defaults.supportsVideoReference) : false,
+      supportsAudioReference: kind === 'video' ? (entry.supportsAudioReference ?? defaults.supportsAudioReference) : false,
+    })
+  }
+  // A catalog whose every entry was unusable degrades to the shipped list rather
+  // than to a plugin with no models at all.
+  return models.length > 0 ? models : BUILTIN_MODELS
+}
+
+/**
+ * Validate one configured entry and resolve it to a spec, or throw.
+ *
+ * Used where the user's input must fail loudly (saving settings) instead of
+ * being silently repaired by {@link normalizeModels}. Returns the spec plus a
+ * human message naming the exact problem, so the settings page can show it.
+ */
+export function modelConfigToSpecs(input: readonly Partial<ModelConfig>[]): { models: readonly ModelSpec[]; errors: string[] } {
+  const errors: string[] = []
+  if (input.length > MAX_CONFIGURED_MODELS) errors.push(`最多 ${MAX_CONFIGURED_MODELS} 个模型。`)
+  const seen = new Set<string>()
+  for (const [index, entry] of input.entries()) {
+    const id = typeof entry?.id === 'string' ? entry.id.trim() : ''
+    if (id === '') errors.push(`第 ${index + 1} 个模型缺少 id。`)
+    else if (seen.has(id)) errors.push(`模型 id 重复：${id}`)
+    else seen.add(id)
+    if (entry?.kind !== 'image' && entry?.kind !== 'video') errors.push(`${id === '' ? `第 ${index + 1} 个模型` : id} 的类型必须是 image 或 video。`)
+    if (entry?.kind === 'video') {
+      if (uniqueSeconds(entry.seconds).length === 0) errors.push(`${id} 需要至少一个时长（秒）。`)
+      if (uniqueStrings(entry.modes).length === 0) errors.push(`${id} 需要至少一个模式。`)
+    }
+    if (uniqueStrings(entry?.sizes).length === 0) errors.push(`${id} 需要至少一个分辨率。`)
+    if (uniqueStrings(entry?.ratios).length === 0) errors.push(`${id} 需要至少一个比例。`)
+  }
+  return { models: normalizeModels(input), errors }
+}
+
+/** Models for one capability from an explicit catalog, preserving order. */
+export function modelsFor(models: readonly ModelSpec[], kind: MediaKind): readonly ModelSpec[] {
+  return models.filter((model) => model.kind === kind)
+}
+
+/** Look one model up by its exact id in an explicit catalog. */
+export function findModel(models: readonly ModelSpec[], id: string): ModelSpec | undefined {
+  return models.find((model) => model.id === id)
+}
+
+/** The default model for a capability (the first of that kind), or undefined. */
+export function defaultModelFor(models: readonly ModelSpec[], kind: MediaKind): ModelSpec | undefined {
+  return modelsFor(models, kind)[0]
+}
+
+/**
+ * Pick the nicest default out of a model's declared options.
+ *
+ * A model's first declaration is not necessarily a good default (the shipped
+ * video model lists 21:9 before 16:9 and 4 s before 5 s). Preference lists make
+ * the familiar defaults win when the model supports them, and fall back to the
+ * model's own first option — never to a value it does not declare.
+ */
+export function preferredOption(options: readonly string[], preferred: readonly string[]): string {
+  for (const value of preferred) if (options.includes(value)) return value
+  return options[0] ?? preferred[0] ?? ''
+}
+
+/** The numeric counterpart of {@link preferredOption} for durations. */
+export function preferredSeconds(options: readonly number[], preferred: readonly number[]): number {
+  for (const value of preferred) if (options.includes(value)) return value
+  return options[0] ?? preferred[0] ?? 5
+}
+
 
 /**
  * The image output dimensions for one tier/ratio pair.
@@ -405,6 +594,17 @@ export interface StudioState {
   readonly keySource: KeySource
   /** Base URL in use. */
   readonly baseUrl: string
+  /**
+   * The catalog the panel actually renders, in dashboard order.
+   *
+   * Carried in every state answer rather than imported by the Client bundle:
+   * the catalog is user-configurable on the Host, so the two halves must agree
+   * on one live list. The Client never derives controls from a compiled-in
+   * table any more.
+   */
+  readonly models: readonly ModelSpec[]
+  /** Whether the active catalog is a user list instead of the shipped default. */
+  readonly modelsCustom: boolean
   /** Model ids the upstream catalog reported, when the probe succeeded. */
   readonly upstreamModels: readonly string[]
   /** Whether the upstream model probe failed. */
@@ -413,6 +613,26 @@ export interface StudioState {
   readonly generations: readonly Generation[]
   /** Generations in flight right now, oldest first. */
   readonly running: readonly RunningJob[]
+}
+
+/**
+ * The configurable catalog, as the Settings page reads and writes it.
+ *
+ * `writable` reports whether this profile accepts settings writes at all (a
+ * headless profile has no settings provider), so the page can disable Save
+ * instead of failing after the user edits a list.
+ */
+export interface ModelsConfig {
+  /** The catalog the plugin is running on right now. */
+  readonly models: readonly ModelSpec[]
+  /** The shipped catalog, offered as the Reset target. */
+  readonly builtin: readonly ModelSpec[]
+  /** True when a user list is active; false means the shipped catalog. */
+  readonly custom: boolean
+  /** Whether this profile accepts a settings write. */
+  readonly writable: boolean
+  /** Why the settings service is unavailable, when it is. */
+  readonly writeError?: string
 }
 
 /** The Host RPC endpoint name shared by both halves. */
@@ -491,6 +711,16 @@ export type StudioRequest =
   | { readonly action: 'optimize'; readonly prompt: string; readonly kind: MediaKind }
   | { readonly action: 'delete'; readonly id: string }
   | { readonly action: 'clear' }
+  /** Read the configurable catalog (used by the Settings section). */
+  | { readonly action: 'models' }
+  /**
+   * Persist a user catalog into this profile's DSH settings.
+   *
+   * `null` resets to the shipped catalog (the config's empty sentinel). The Host
+   * validates the list against the Config schema, writes it through the DSH
+   * settings service, and answers with the resulting live catalog.
+   */
+  | { readonly action: 'saveModels'; readonly models: readonly ModelConfig[] | null }
 
 /** The Host's answer to one request. */
 export interface StudioResult {
@@ -499,4 +729,6 @@ export interface StudioResult {
   readonly created?: Generation
   /** The rewritten prompt, when the request was a prompt optimization. */
   readonly prompt?: string
+  /** The live catalog, when the request read or wrote it. */
+  readonly models?: ModelsConfig
 }

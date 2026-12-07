@@ -9,7 +9,15 @@
  */
 
 import type { ClientConnectionLike, RpcResult } from './contracts.js'
-import { ENDPOINT, type GenerationRequest, type MediaKind, type StudioResult, type StudioState } from '../types.js'
+import {
+  ENDPOINT,
+  type GenerationRequest,
+  type MediaKind,
+  type ModelConfig,
+  type ModelsConfig,
+  type StudioResult,
+  type StudioState,
+} from '../types.js'
 
 /** Failure raised by the Host; `code` is stable enough to switch on. */
 export class ActionError extends Error {
@@ -57,6 +65,10 @@ export interface ClientApi {
   remove(id: string, signal?: AbortSignal): Promise<StudioState>
   /** Delete every generation. */
   clear(signal?: AbortSignal): Promise<StudioState>
+  /** Read the configurable model catalog (the Settings page). */
+  models(signal?: AbortSignal): Promise<ModelsConfig>
+  /** Persist a catalog; `null` resets to the shipped one. */
+  saveModels(models: readonly ModelConfig[] | null, signal?: AbortSignal): Promise<ModelsConfig>
 }
 
 /** Unwrap one endpoint result, converting a failure into a thrown error. */
@@ -74,6 +86,10 @@ function normalizeState(value: StudioState): StudioState {
     configured: value?.configured === true,
     keySource: value?.keySource ?? 'none',
     baseUrl: typeof value?.baseUrl === 'string' ? value.baseUrl : '',
+    // A Host from an older release may omit the catalog; the page then falls
+    // back to its built-in table rather than rendering no model controls.
+    models: Array.isArray(value?.models) ? value.models : [],
+    modelsCustom: value?.modelsCustom === true,
     upstreamModels: Array.isArray(value?.upstreamModels) ? value.upstreamModels : [],
     ...(typeof value?.upstreamModelsError === 'string' ? { upstreamModelsError: value.upstreamModelsError } : {}),
     generations: Array.isArray(value?.generations) ? value.generations : [],
@@ -81,10 +97,29 @@ function normalizeState(value: StudioState): StudioState {
   }
 }
 
+/**
+ * Combine the plugin lifetime with one call's signal.
+ *
+ * `AbortSignal.any` is recent; an older WebView that lacks it would make EVERY
+ * call throw and leave the panel permanently on its loading state. The fallback
+ * links the two through a plain controller instead.
+ */
+function combineSignals(lifetime: AbortSignal, signal: AbortSignal): AbortSignal {
+  const anyOf = (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any
+  if (typeof anyOf === 'function') return anyOf.call(AbortSignal, [lifetime, signal])
+  if (lifetime.aborted) return lifetime
+  if (signal.aborted) return signal
+  const controller = new AbortController()
+  const onAbort = (): void => controller.abort()
+  lifetime.addEventListener('abort', onAbort, { once: true })
+  signal.addEventListener('abort', onAbort, { once: true })
+  return controller.signal
+}
+
 /** Create the API bound to this plugin's Fiber lifetime. */
 export function createApi(connection: ClientConnectionLike, lifetime: AbortSignal): ClientApi {
   const call = async (payload: Record<string, unknown>, signal?: AbortSignal): Promise<StudioResult> => {
-    const signalToUse = signal === undefined ? lifetime : AbortSignal.any([lifetime, signal])
+    const signalToUse = signal === undefined ? lifetime : combineSignals(lifetime, signal)
     return unwrap(await connection.rpc.call<StudioResult>('/api', ENDPOINT, payload, signalToUse))
   }
   return {
@@ -115,6 +150,16 @@ export function createApi(connection: ClientConnectionLike, lifetime: AbortSigna
     },
     async clear(signal) {
       return normalizeState((await call({ action: 'clear' }, signal)).state)
+    },
+    async models(signal) {
+      const result = await call({ action: 'models' }, signal)
+      if (result.models === undefined) throw new ActionError('invalid-response', 'Host 没有返回模型目录。')
+      return result.models
+    },
+    async saveModels(models, signal) {
+      const result = await call({ action: 'saveModels', models }, signal)
+      if (result.models === undefined) throw new ActionError('invalid-response', 'Host 没有返回保存后的模型目录。')
+      return result.models
     },
   }
 }

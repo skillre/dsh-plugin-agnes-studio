@@ -35,6 +35,10 @@ const result = await build({
   external: ['react', 'react/jsx-runtime'],
   write: false,
   logLevel: 'warning',
+  // The bundle is loaded eagerly at GUI boot (`dsh.client.immediately`), so its
+  // parse time is startup cost. Minification cuts the shipped size roughly in
+  // half with no runtime dependency change.
+  minify: true,
   legalComments: 'none',
   // `automatic` compiles JSX to `require('react/jsx-runtime').jsx(...)`. The
   // previous `transform` (classic) emitted `React.createElement(...)` while only

@@ -39,7 +39,8 @@ export const STUDIO_CSS = `
    values the host itself uses, so a DSH line without the token degrades to a
    correct-looking panel rather than to no styling.
    ------------------------------------------------------------------------- */
-.agnes {
+.agnes,
+.agnesSet {
   --a-surface: var(--dsw-alias-bg-layer-1, #fff);
   --a-surface-2: var(--dsw-alias-bg-layer-2, #f9fafb);
   --a-field: var(--dsw-specific-input-major, #fff);
@@ -91,7 +92,8 @@ export const STUDIO_CSS = `
 
 /* The dark theme lightens the accent: the light-mode indigo is too dark to read
    as a 12px label on a near-black surface, and too dark to show as a 1px border. */
-[data-ds-dark-theme] .agnes {
+[data-ds-dark-theme] .agnes,
+[data-ds-dark-theme] .agnesSet {
   --a-accent: #818cf8;
   --a-accent-2: #38bdf8;
 }
@@ -193,6 +195,11 @@ export const STUDIO_CSS = `
   .agnes__body { display: flex; flex-direction: column; overflow: visible; }
   .agnes__composer,
   .agnes__gallery { overflow: visible; max-height: none; }
+  /* A vertical rail at the top of a stacked layout would waste the full width;
+     the collapsed state becomes a compact horizontal bar instead. */
+  .agnes__composer--collapsed { flex-direction: row; align-items: center; padding: 6px 10px; }
+  .agnes__rail { flex-direction: row; width: auto; padding-top: 0; }
+  .agnes__railLabel { writing-mode: horizontal-tb; transform: none; }
 }
 
 /* ---------------------------------------------------------------------------
@@ -227,6 +234,70 @@ export const STUDIO_CSS = `
   -webkit-mask-image: linear-gradient(180deg, #000 0, #000 calc(100% - 22px), transparent 100%);
   mask-image: linear-gradient(180deg, #000 0, #000 calc(100% - 22px), transparent 100%);
 }
+
+/* ---------------------------------------------------------------------------
+   Collapsible composer
+   ---------------------------------------------------------------------------
+   The form column is the primary tool, but on a wide screen the gallery is
+   where the work is looked at. Collapsing keeps a labelled rail instead of
+   removing the column, so re-opening is a visible one-click affordance and the
+   gallery does not reflow into a layout with no visible way back.
+   ------------------------------------------------------------------------- */
+.agnes__body--collapsed { grid-template-columns: 44px minmax(0, 1fr); }
+.agnes__composer--collapsed {
+  padding: 6px 5px;
+  align-items: center;
+  overflow: hidden;
+}
+.agnes__rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding-top: 2px;
+}
+.agnes__railToggle,
+.agnes__composerToggle {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--a-border);
+  border-radius: var(--a-radius-sm);
+  background: var(--a-surface-2);
+  color: var(--a-fg-2);
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+.agnes__railToggle:hover,
+.agnes__composerToggle:hover { color: var(--a-fg); background: color-mix(in srgb, var(--a-fg) 6%, transparent); }
+.agnes__railToggle:focus-visible,
+.agnes__composerToggle:focus-visible { outline: 2px solid var(--a-accent); outline-offset: 1px; }
+.agnes__railLabel {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--a-fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  max-height: 100%;
+}
+.agnes__composerTop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-bottom: 12px;
+}
+.agnes__composerTop .agnes__tabs { flex: 1; }
+
+/* A hint that names a real configuration gap, not informational copy. */
+.agnes__hint--warn { color: var(--a-warn); }
 
 /* The pinned action row. Without it the submit is the last thing in a long form
    and scrolls out of reach on the video tab, which reads as "there is no way to
@@ -1690,6 +1761,195 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   font-weight: 600;
   color: var(--a-accent);
   font-variant-numeric: tabular-nums;
+}
+
+
+/* ---------------------------------------------------------------------------
+   Settings page
+   ---------------------------------------------------------------------------
+   One settings section inside DSH's own settings shell. It inherits the same
+   tokens as the studio panel, so switching DSH theme or locale keeps it looking
+   like part of the app rather than a second design system.
+   ------------------------------------------------------------------------- */
+.agnesSet {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  color: var(--a-fg);
+  font-size: 13px;
+}
+.agnesSet__head { display: flex; flex-direction: column; gap: 5px; }
+.agnesSet__titleRow { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.agnesSet__title { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+.agnesSet__intro { margin: 0; font-size: 12px; line-height: 1.55; color: var(--a-fg-2); }
+.agnesSet__hint { font-size: 11px; line-height: 1.5; color: var(--a-fg-3); }
+.agnesSet__warn { margin: 2px 0 0; font-size: 12px; line-height: 1.5; color: var(--a-warn); }
+
+.agnesSet__badge {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 9px;
+  border: 1px solid var(--a-border);
+  border-radius: 999px;
+  background: var(--a-surface-2);
+  color: var(--a-fg-2);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.agnesSet__badge--custom { border-color: var(--a-accent-line); background: var(--a-accent-soft); color: var(--a-accent); }
+
+.agnesSet__error,
+.agnesSet__notice,
+.agnesSet__loading {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid var(--a-border);
+  border-radius: var(--a-radius);
+  background: var(--a-surface-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.agnesSet__error { border-color: color-mix(in srgb, var(--a-danger) 38%, var(--a-border)); color: var(--a-fg); }
+.agnesSet__error strong { color: var(--a-danger); font-size: 12px; }
+.agnesSet__notice { border-color: color-mix(in srgb, var(--a-ok) 38%, var(--a-border)); color: var(--a-fg-2); }
+
+.agnesSet__group { display: flex; flex-direction: column; gap: 9px; }
+.agnesSet__groupHead { display: flex; align-items: center; gap: 8px; }
+.agnesSet__groupTitle { margin: 0; font-size: 12.5px; font-weight: 650; }
+.agnesSet__count { font-size: 11px; color: var(--a-fg-3); font-variant-numeric: tabular-nums; }
+.agnesSet__spacer { flex: 1; }
+.agnesSet__empty {
+  margin: 0;
+  padding: 12px;
+  border: 1px dashed var(--a-border-strong);
+  border-radius: var(--a-radius);
+  color: var(--a-fg-3);
+  font-size: 12px;
+  text-align: center;
+}
+
+.agnesSet__add {
+  appearance: none;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--a-border-strong);
+  border-radius: 999px;
+  background: var(--a-surface);
+  color: var(--a-fg-2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.agnesSet__add:hover:not(:disabled) { color: var(--a-accent); border-color: var(--a-accent-line); background: var(--a-accent-soft); }
+.agnesSet__add:disabled { opacity: 0.5; cursor: default; }
+
+.agnesSet__card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--a-border);
+  border-radius: var(--a-radius-lg);
+  background: var(--a-surface);
+  box-shadow: var(--a-shadow);
+}
+.agnesSet__cardHead { display: flex; align-items: flex-end; gap: 9px; }
+.agnesSet__kind {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--a-accent);
+}
+.agnesSet__kind--video { background: var(--a-accent-2); }
+.agnesSet__field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.agnesSet__field--grow { flex: 1; }
+.agnesSet__label { font-size: 10.5px; font-weight: 600; color: var(--a-fg-2); letter-spacing: 0.01em; }
+.agnesSet__input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--a-border-strong);
+  border-radius: var(--a-radius-sm);
+  background: var(--a-field);
+  color: var(--a-fg);
+  font: inherit;
+  font-size: 12px;
+}
+.agnesSet__input:focus { outline: 2px solid var(--a-accent); outline-offset: 0; border-color: transparent; }
+.agnesSet__input:disabled { opacity: 0.6; }
+.agnesSet__grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.agnesSet__toggles { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.agnesSet__check { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--a-fg-2); cursor: pointer; }
+.agnesSet__check input { accent-color: var(--a-accent); }
+.agnesSet__remove {
+  flex: none;
+  width: 27px;
+  height: 27px;
+  margin-bottom: 1px;
+  border: 1px solid var(--a-border);
+  border-radius: var(--a-radius-sm);
+  background: var(--a-surface-2);
+  color: var(--a-fg-3);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+.agnesSet__remove:hover:not(:disabled) { color: var(--a-danger); border-color: color-mix(in srgb, var(--a-danger) 38%, var(--a-border)); }
+.agnesSet__remove:disabled { opacity: 0.45; cursor: default; }
+
+.agnesSet__foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--a-border);
+}
+.agnesSet__save,
+.agnesSet__reset {
+  appearance: none;
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.agnesSet__save {
+  border: 1px solid transparent;
+  color: #fff;
+  background: linear-gradient(135deg, var(--a-accent), var(--a-accent-2));
+  box-shadow: 0 1px 2px rgba(30, 27, 75, 0.18);
+}
+.agnesSet__save:disabled { opacity: 0.55; cursor: default; }
+.agnesSet__reset {
+  border: 1px solid var(--a-border-strong);
+  background: var(--a-surface);
+  color: var(--a-fg-2);
+}
+.agnesSet__reset:hover:not(:disabled) { color: var(--a-fg); }
+.agnesSet__reset:disabled { opacity: 0.55; cursor: default; }
+
+@media (max-width: 560px) {
+  .agnesSet__grid { grid-template-columns: 1fr; }
+  .agnesSet__cardHead { flex-wrap: wrap; }
 }
 
 @media (prefers-reduced-motion: reduce) {

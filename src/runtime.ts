@@ -22,12 +22,18 @@ import { asStudioError, notConfigured, StudioError } from './errors.js'
 import { createClient, dataUriFor, defaultSleep, validateRequest, type AgnesClient, type ClientDeps } from './agnes.js'
 import { newGenerationId, type StudioStore } from './store.js'
 import {
+  BUILTIN_MODELS,
   defaultModelFor,
+  preferredOption,
+  preferredSeconds,
   isStoredReference,
   type Generation,
   type GenerationRequest,
   type MediaKind,
   type MediaReference,
+  type ModelConfig,
+  type ModelSpec,
+  type ModelsConfig,
   type RunningJob,
   type StudioState,
   type KeySource,
@@ -36,6 +42,19 @@ import {
 /** Resolve the API key plus the source it came from. */
 export interface KeyResolver {
   (): Promise<{ key: string; source: KeySource }>
+}
+
+/**
+ * The settings-service port behind the model catalog.
+ *
+ * Kept as an interface here so this module stays free of DSH-service details and
+ * unit tests can supply a plain in-memory implementation.
+ */
+export interface ModelSettingsPort {
+  /** Read the active catalog plus whether this profile accepts writes. */
+  read(): Promise<ModelsConfig>
+  /** Persist a catalog (null resets to the shipped one) and answer the result. */
+  save(models: readonly ModelConfig[] | null): Promise<ModelsConfig>
 }
 
 /** Dependencies the runtime needs. */
@@ -53,6 +72,17 @@ export interface RuntimeDeps {
   readonly retryBaseDelayMs?: number
   /** Ceiling for that exponential backoff. */
   readonly retryMaxDelayMs?: number
+  /**
+   * The ACTIVE model catalog, read per operation.
+   *
+   * A getter so a settings save takes effect on the next request and the next
+   * `state()` without remounting the plugin.
+   */
+  readonly models: () => readonly ModelSpec[]
+  /** Whether the active catalog is a user list rather than the shipped default. */
+  readonly modelsCustom?: () => boolean
+  /** Settings persistence for the catalog; absent in a headless test runtime. */
+  readonly modelSettings?: ModelSettingsPort
   readonly fetchImpl?: ClientDeps['fetchImpl']
   readonly sleep?: ClientDeps['sleep']
   readonly now?: () => Date
@@ -88,6 +118,12 @@ export interface StudioRuntime {
   mediaPath(id: string): Promise<string | undefined>
   /** Whether a key is currently resolvable. */
   isConfigured(): Promise<boolean>
+  /** The ACTIVE model catalog, read at call time. */
+  models(): readonly ModelSpec[]
+  /** Read the configurable catalog and this profile's write capability. */
+  modelsConfig(): Promise<ModelsConfig>
+  /** Persist a user catalog; null resets to the shipped default. */
+  saveModels(models: readonly ModelConfig[] | null): Promise<ModelsConfig>
   /** Abort every running job; called from the plugin Fiber's teardown. */
   dispose(): void
 }
@@ -160,6 +196,7 @@ export function createRuntime(deps: RuntimeDeps): StudioRuntime {
     videoTimeoutMs: deps.videoTimeoutMs,
     pollIntervalMs: deps.pollIntervalMs,
     maxMediaBytes: deps.maxMediaBytes,
+    models: deps.models,
     ...(deps.sleep === undefined ? {} : { sleep: deps.sleep }),
   })
 
@@ -195,6 +232,8 @@ export function createRuntime(deps: RuntimeDeps): StudioRuntime {
       configured,
       keySource,
       baseUrl: deps.baseUrl,
+      models: deps.models(),
+      modelsCustom: deps.modelsCustom?.() ?? false,
       upstreamModels: [],
       generations,
       running: [...jobs.values()].map((entry) => entry.job),
@@ -280,7 +319,7 @@ export function createRuntime(deps: RuntimeDeps): StudioRuntime {
     // video model named for an image would come back as a failed CARD instead of
     // the immediate refusal the caller can act on. The key check runs first so an
     // unconfigured profile still reports "no key" rather than a parameter detail.
-    validateRequest(request)
+    validateRequest(request, deps.models())
     // Resolve stored references BEFORE a job exists, so an editor pointing at a
     // record that has since been deleted refuses immediately instead of becoming
     // a failed card the user cannot explain.
@@ -642,16 +681,59 @@ export function createRuntime(deps: RuntimeDeps): StudioRuntime {
         return false
       }
     },
+
+    models() {
+      return deps.models()
+    },
+
+    async modelsConfig() {
+      if (deps.modelSettings !== undefined) return deps.modelSettings.read()
+      // No settings service in this deployment: report the live catalog and mark
+      // it read-only instead of failing the page.
+      return {
+        models: deps.models(),
+        builtin: BUILTIN_MODELS,
+        custom: deps.modelsCustom?.() ?? false,
+        writable: false,
+        writeError: '当前部署没有挂载 DSH 设置服务，模型目录只能通过配置文件修改。',
+      }
+    },
+
+    async saveModels(models) {
+      if (deps.modelSettings === undefined) {
+        throw new StudioError('storage-failed', '当前部署没有挂载 DSH 设置服务，无法保存模型目录。')
+      }
+      return deps.modelSettings.save(models)
+    },
   }
 }
 
 /** The default request for a capability, used when a tool omits parameters. */
-export function defaultRequest(kind: MediaKind, prompt: string): GenerationRequest {
-  const model = defaultModelFor(kind)
+export function defaultRequest(kind: MediaKind, prompt: string, models: readonly ModelSpec[]): GenerationRequest {
+  const model = defaultModelFor(models, kind)
+  // A catalog may legitimately contain no model of one kind; the caller turns
+  // this into a precise refusal instead of sending a request with no model id.
+  if (model === undefined) throw new StudioError('invalid-model', `没有可用的${kind === 'image' ? '图片' : '视频'}模型，请先在设置中配置。`)
   if (kind === 'image') {
-    return { kind: 'image', prompt, model: model.id, size: '1K', ratio: '1:1', references: [] }
+    return {
+      kind: 'image',
+      prompt,
+      model: model.id,
+      size: preferredOption(model.sizes, ['1K']),
+      ratio: preferredOption(model.ratios, ['1:1']),
+      references: [],
+    }
   }
-  return { kind: 'video', prompt, model: model.id, mode: 'text', size: '720P', ratio: '16:9', seconds: 5, references: [] }
+  return {
+    kind: 'video',
+    prompt,
+    model: model.id,
+    mode: preferredOption(model.modes, ['text']),
+    size: preferredOption(model.sizes, ['720P']),
+    ratio: preferredOption(model.ratios, ['16:9']),
+    seconds: preferredSeconds(model.seconds, [5]),
+    references: [],
+  }
 }
 
 /** Re-export for callers that only import this module. */

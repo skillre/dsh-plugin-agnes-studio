@@ -112,13 +112,20 @@ describe('shipped client bundle', () => {
     expect(unique.every((spec) => spec === 'react' || spec === 'react/jsx-runtime')).toBe(true)
   })
 
-  it('applies and registers the sidebar entry and the studio page', () => {
+  it('applies and registers the studio surfaces and the DSH settings section', () => {
     const { exports } = loadShippedBundle()
     const apply = exports['apply']
     expect(typeof apply).toBe('function')
     const { ctx, registrations } = fakeContext()
     ;(apply as (context: unknown) => void)(ctx)
-    expect(registrations.map((entry) => entry.slot)).toEqual(['sidebar.panellist', 'main'])
+    // Sidebar entry + studio page, plus the model-catalog settings page and its
+    // navigation icon: the configuration lives in DSH Settings, not in the panel.
+    expect(registrations.map((entry) => entry.slot)).toEqual([
+      'sidebar.panellist',
+      'main',
+      'settings.section',
+      'settings.section.icon',
+    ])
   })
 
   it('RENDERS both registered surfaces without throwing', () => {
@@ -126,7 +133,7 @@ describe('shipped client bundle', () => {
     const { exports } = loadShippedBundle()
     const { ctx, registrations } = fakeContext()
     ;(exports['apply'] as (context: unknown) => void)(ctx)
-    expect(registrations).toHaveLength(2)
+    expect(registrations).toHaveLength(4)
     for (const registration of registrations) {
       let rendered: unknown
       expect(() => {

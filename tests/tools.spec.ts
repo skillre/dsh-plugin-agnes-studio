@@ -8,10 +8,25 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { describeGeneration, imageRequestFrom, videoRequestFrom } from '../src/tools.js'
+import {
+  describeGeneration,
+  imageRequestFrom as imageRequestFromWithModels,
+  videoRequestFrom as videoRequestFromWithModels,
+  type ImageArgs,
+  type VideoArgs,
+} from '../src/tools.js'
 import { createKeyResolver } from '../src/index.js'
-import { resolveConfig, expandHome, resolveDataDir } from '../src/config.js'
-import type { Generation } from '../src/types.js'
+import { createModelResolver, modelsGet, resolveConfig, expandHome, resolveDataDir } from '../src/config.js'
+import { BUILTIN_MODELS, type Generation, type ImageRequest, type ModelSpec, type VideoRequest } from '../src/types.js'
+
+/** Map tool arguments against the shipped catalog, the default deployment. */
+function imageRequestFrom(args: ImageArgs, models: readonly ModelSpec[] = BUILTIN_MODELS): ImageRequest {
+  return imageRequestFromWithModels(args, models)
+}
+
+function videoRequestFrom(args: VideoArgs, models: readonly ModelSpec[] = BUILTIN_MODELS): VideoRequest {
+  return videoRequestFromWithModels(args, models)
+}
 
 describe('image tool arguments', () => {
   it('defaults to the newest image model and a square 1K canvas', () => {
@@ -173,6 +188,31 @@ describe('configuration', () => {
   it('expands a leading tilde', () => {
     expect(expandHome('~/.dsh/agnes-studio', '/Users/x')).toBe('/Users/x/.dsh/agnes-studio')
     expect(expandHome('/absolute/path', '/Users/x')).toBe('/absolute/path')
+  })
+
+  it('defaults the model catalog to empty, meaning the shipped models', () => {
+    expect(resolveConfig().models).toEqual([])
+  })
+
+  it('normalizes a configured catalog and keeps unusable entries out of the way', () => {
+    const config = resolveConfig({
+      models: [{ id: 'my-image', kind: 'image', sizes: ['512'], ratios: ['1:1'], maxImages: 2 }],
+    } as never)
+    expect(config.models).toHaveLength(1)
+    expect(config.models[0]).toMatchObject({ id: 'my-image', kind: 'image', sizes: ['512'] })
+  })
+
+  it('resolves the LIVE catalog through the cached resolver', () => {
+    let current: readonly never[] | Array<{ id: string; kind: 'image' }> = []
+    const resolve = createModelResolver(() => current as never)
+    expect(resolve().map((model) => model.id)).toContain('agnes-image-2.5-flash')
+    current = [{ id: 'my-image', kind: 'image' }]
+    expect(resolve().map((model) => model.id)).toEqual(['my-image'])
+  })
+
+  it('reads a plain models array from a config that was not resolved by the loader', () => {
+    expect(modelsGet({ models: [{ id: 'x', kind: 'video' }] })()).toEqual([{ id: 'x', kind: 'video' }])
+    expect(modelsGet({})()).toEqual([])
   })
 
   it('defaults dataDir to empty so it follows the harness home', () => {

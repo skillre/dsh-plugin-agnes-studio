@@ -23,6 +23,17 @@
         dataDir: ''
         # Register the agnes_image / agnes_video model tools.
         enableTools: true
+        # The model catalog offered to the panel and the model tools.
+        #
+        # EDIT THIS FROM DSH SETTINGS → AGNES STUDIO. It is a VOLATILE field: a
+        # save is committed into the running plugin without a restart, so live
+        # generations survive and the tool schemas are rebuilt. An empty list is
+        # the sentinel for the five built-in models, which is what keeps Reset a
+        # single write instead of a frozen copy of today's defaults.
+        #
+        # A hand-written row may name just `id` and `kind`; the rest of each
+        # entry falls back to that kind's shipped defaults.
+        models: []
         # How many generations to keep; older ones and their files are evicted.
         historyLimit: 200
         # Image generation timeout (the upstream docs recommend 60-360 s).

@@ -2,7 +2,7 @@
  * The Agnes API client: image generation, asynchronous video generation and the
  * model catalog.
  *
- * Every request is built from the {@link MODELS} capability table rather than
+ * Every request is built from the ACTIVE capability table rather than
  * from free-form parameters, so an unsupported combination is refused here with
  * a precise message instead of being sent and rejected with HTTP 400. The two
  * APIs have different shapes and this module is the only place that knows it:
@@ -20,13 +20,7 @@
 
 import {
   findModel,
-  IMAGE_RATIOS,
-  IMAGE_SIZES,
   LIMITS,
-  VIDEO_MODES,
-  VIDEO_RATIOS,
-  VIDEO_SECONDS,
-  VIDEO_SIZES,
   type GenerationRequest,
   type ImageRequest,
   type ImageRatio,
@@ -100,6 +94,14 @@ export interface ClientDeps {
   readonly videoTimeoutMs: number
   readonly pollIntervalMs: number
   readonly maxMediaBytes: number
+  /**
+   * The ACTIVE model catalog, read per request.
+   *
+   * A getter, not a snapshot: the user can edit the catalog from DSH settings
+   * while the plugin is running, and the next request must validate against the
+   * new list without remounting the plugin.
+   */
+  readonly models: () => readonly ModelSpec[]
   /** Sleep helper; injectable so poll tests need no real timers. */
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
@@ -304,9 +306,15 @@ export function assertReferenceLocator(reference: MediaReference): void {
   assertPublicReference(reference)
 }
 
-/** Validate one request against the model table before any network call. */
-export function validateRequest(request: GenerationRequest): ModelSpec {
-  const model = findModel(request.model)
+/**
+ * Validate one request against the ACTIVE model catalog before any network call.
+ *
+ * The catalog is passed in rather than imported because it is configurable: a
+ * configured size/ratio/duration is legal exactly when the selected model
+ * declares it, and the shipped table is only the default catalog.
+ */
+export function validateRequest(request: GenerationRequest, models: readonly ModelSpec[]): ModelSpec {
+  const model = findModel(models, request.model)
   if (!model) throw new StudioError('invalid-model', `未知的 Agnes 模型：${request.model}`)
   if (model.kind !== request.kind) {
     throw new StudioError('invalid-model', `${model.id} 是${model.kind === 'image' ? '图片' : '视频'}模型，不能用于${request.kind === 'image' ? '生图' : '生视频'}。`)
@@ -316,8 +324,12 @@ export function validateRequest(request: GenerationRequest): ModelSpec {
     throw new StudioError('bad-request', `提示词超过 ${LIMITS.prompt} 字符上限。`)
   }
   if (request.kind === 'image') {
-    if (!IMAGE_SIZES.includes(request.size)) throw new StudioError('invalid-parameter', `${model.id} 不支持尺寸 ${request.size}。`)
-    if (!IMAGE_RATIOS.includes(request.ratio)) throw new StudioError('invalid-parameter', `${model.id} 不支持比例 ${request.ratio}。`)
+    if (!model.sizes.includes(request.size)) {
+      throw new StudioError('invalid-parameter', `${model.id} 不支持尺寸 ${request.size}；可用：${model.sizes.join(' / ')}。`)
+    }
+    if (!model.ratios.includes(request.ratio)) {
+      throw new StudioError('invalid-parameter', `${model.id} 不支持比例 ${request.ratio}；可用：${model.ratios.join(' / ')}。`)
+    }
     const images = request.references.filter((reference) => reference.kind === 'image')
     if (images.length > model.maxImages) {
       throw new StudioError('invalid-reference', `${model.id} 最多接受 ${model.maxImages} 张参考图，收到 ${images.length} 张。`)
@@ -329,12 +341,14 @@ export function validateRequest(request: GenerationRequest): ModelSpec {
     return model
   }
   if (!model.modes.includes(request.mode)) {
-    throw new StudioError('invalid-parameter', `${model.id} 不支持 ${request.mode} 模式。`)
+    throw new StudioError('invalid-parameter', `${model.id} 不支持 ${request.mode} 模式；可用：${model.modes.join(' / ')}。`)
   }
   if (!model.sizes.includes(request.size)) {
     throw new StudioError('invalid-parameter', `${model.id} 的分辨率只支持 ${model.sizes.join(' / ')}。`)
   }
-  if (!VIDEO_RATIOS.includes(request.ratio)) throw new StudioError('invalid-parameter', `${model.id} 不支持比例 ${request.ratio}。`)
+  if (!model.ratios.includes(request.ratio)) {
+    throw new StudioError('invalid-parameter', `${model.id} 不支持比例 ${request.ratio}；可用：${model.ratios.join(' / ')}。`)
+  }
   if (!model.seconds.includes(request.seconds)) {
     throw new StudioError('invalid-parameter', `${model.id} 的时长只支持 ${model.seconds.join('/')} 秒。`)
   }
@@ -566,7 +580,7 @@ export function createClient(deps: ClientDeps): AgnesClient {
 
   return {
     async generateImage(request, options = {}) {
-      validateRequest(request)
+      validateRequest(request, deps.models())
       const { text } = await postJson('/images/generations', buildImageBody(request), deps.imageTimeoutMs, options)
       const parsed = parseImageResponse(text)
       const bytes = parsed.b64 !== undefined
@@ -584,7 +598,7 @@ export function createClient(deps: ClientDeps): AgnesClient {
     },
 
     async generateVideo(request, options = {}) {
-      validateRequest(request)
+      validateRequest(request, deps.models())
       const { text } = await postJson('/videos', buildVideoBody(request), 120_000, options)
       const created = parseCreateResponse(text)
       const deadline = Date.now() + deps.videoTimeoutMs

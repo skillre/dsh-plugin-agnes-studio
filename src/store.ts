@@ -117,24 +117,43 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
     return run
   }
 
+  /**
+   * The parsed index, cached for the lifetime of this handle.
+   *
+   * Every panel poll and EVERY media request used to re-read and re-parse the
+   * whole index: opening a gallery of N images meant N file reads plus N JSON
+   * parses before the first byte of any picture was served. This store owns the
+   * directory exclusively (see the module note), so an in-memory copy is the
+   * authoritative read image; every mutation below replaces it.
+   */
+  let indexCache: Generation[] | undefined
+
   /** Read the index, treating a missing or corrupt file as empty. */
-  const readIndex = async (): Promise<Generation[]> => {
+  const readIndex = async (): Promise<readonly Generation[]> => {
+    if (indexCache !== undefined) return indexCache
     let text: string
     try {
       text = await readFile(indexPath, 'utf8')
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        indexCache = []
+        return indexCache
+      }
       throw new StudioError('storage-failed', `无法读取生成记录索引：${(error as Error).message}`)
     }
     try {
       const parsed = JSON.parse(text) as Partial<IndexFile>
-      return Array.isArray(parsed.generations) ? parsed.generations.filter(isGeneration) : []
+      indexCache = Array.isArray(parsed.generations) ? parsed.generations.filter(isGeneration) : []
     } catch {
       // A corrupt index must not brick the dashboard: the media files are still
       // usable, so start from an empty index rather than failing every request.
-      return []
+      indexCache = []
     }
+    return indexCache
   }
+
+  /** The resolved artifact path per generation id, so headers/reads skip stats. */
+  const fileCache = new Map<string, { path: string; mediaType: string }>()
 
   /** Write the index atomically. */
   const writeIndex = async (generations: Generation[]): Promise<void> => {
@@ -160,6 +179,8 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
 
   /** Find the artifact file for one id, trying the recorded type first. */
   const findFile = async (generation: Generation): Promise<{ path: string; mediaType: string } | undefined> => {
+    const cached = fileCache.get(generation.id)
+    if (cached !== undefined) return cached
     const recorded = generation.asset?.mediaType
     const candidates = recorded === undefined ? [] : [recorded]
     candidates.push('image/png', 'image/jpeg', 'image/webp', 'image/gif', 'video/mp4', 'video/webm', 'application/octet-stream')
@@ -167,7 +188,11 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
       const path = join(mediaDir, `${generation.id}${extensionFor(mediaType)}`)
       try {
         const info = await stat(path)
-        if (info.isFile()) return { path, mediaType }
+        if (info.isFile()) {
+          const found = { path, mediaType }
+          fileCache.set(generation.id, found)
+          return found
+        }
       } catch {
         continue
       }
@@ -177,7 +202,9 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
 
   return {
     async list() {
-      return readIndex()
+      // Copy: the cached array is store state, and a caller sorting it in place
+      // must not reorder the store's own view.
+      return [...(await readIndex())]
     },
 
     async append(generation, bytes, mediaType) {
@@ -208,6 +235,8 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
         const next = [stored, ...current.filter((entry) => entry.id !== stored.id)]
         const evicted = next.splice(historyLimit)
         await writeIndex(next)
+        indexCache = next
+        for (const entry of evicted) fileCache.delete(entry.id)
         await Promise.all(evicted.map((entry) => removeFile(entry.id, entry.asset?.mediaType)))
         return stored
       })
@@ -218,7 +247,10 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
         const current = await readIndex()
         const target = current.find((entry) => entry.id === id)
         if (target === undefined) return false
-        await writeIndex(current.filter((entry) => entry.id !== id))
+        const next = current.filter((entry) => entry.id !== id)
+        await writeIndex(next)
+        indexCache = next
+        fileCache.delete(id)
         await removeFile(id, target.asset?.mediaType)
         return true
       })
@@ -228,6 +260,8 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
       return serialize(async () => {
         const current = await readIndex()
         await writeIndex([])
+        indexCache = []
+        fileCache.clear()
         await Promise.all(current.map((entry) => removeFile(entry.id, entry.asset?.mediaType)))
         return current.length
       })

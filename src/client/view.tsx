@@ -40,15 +40,20 @@ import type { ClientLocaleLike, SidebarEntryProps } from './contracts.js'
 import { StudioStyles } from './styles.js'
 import type { Translate } from './text.js'
 import {
+  BUILTIN_MODELS,
   IMAGE_DIMENSIONS as IMAGE_DIMENSIONS_REF,
   IMAGE_RATIOS,
   IMAGE_SIZES,
   LIMITS,
-  VIDEO_DIMENSIONS as VIDEO_DIMENSIONS_REF,
   VIDEO_MODES,
   VIDEO_RATIOS,
   VIDEO_SECONDS,
+  VIDEO_SIZES,
+  VIDEO_DIMENSIONS as VIDEO_DIMENSIONS_REF,
+  defaultModelFor,
   modelsFor,
+  preferredOption,
+  preferredSeconds,
   type Generation,
   type GenerationAsset,
   type GenerationRequest,
@@ -126,33 +131,124 @@ interface VideoDraft {
   references: string[]
 }
 
-/** The default image draft: the newest model at a square 1K canvas. */
-function initialImageDraft(): ImageDraft {
-  const model = modelsFor('image')[0]
+/**
+ * The default image draft: the first configured image model and its defaults.
+ *
+ * The catalog is passed in rather than imported: models are configurable, and
+ * the draft must start on a model that actually exists. The shipped catalog is
+ * the fast-paint default before the Host's first state answer arrives.
+ */
+function initialImageDraft(models: readonly ModelSpec[] = BUILTIN_MODELS): ImageDraft {
+  const model = defaultModelFor(models, 'image')
   return {
     prompt: '',
     model: model?.id ?? '',
-    size: '1K',
-    ratio: '1:1',
+    size: preferredOption(model?.sizes ?? [], ['1K']),
+    ratio: preferredOption(model?.ratios ?? [], ['1:1']),
     references: [],
   }
 }
 
-/** The default video draft: the full model, text mode, 720P, 5 seconds. */
-function initialVideoDraft(): VideoDraft {
-  const model = modelsFor('video')[0]
+/** The default video draft: the first configured video model and its defaults. */
+function initialVideoDraft(models: readonly ModelSpec[] = BUILTIN_MODELS): VideoDraft {
+  const model = defaultModelFor(models, 'video')
   return {
     prompt: '',
     model: model?.id ?? '',
-    mode: 'text',
-    size: (model?.sizes[0] as VideoSize | undefined) ?? '720P',
-    ratio: '16:9',
-    seconds: 5,
+    mode: preferredOption(model?.modes ?? [], ['text']),
+    size: preferredOption(model?.sizes ?? [], ['720P']),
+    ratio: preferredOption(model?.ratios ?? [], ['16:9']),
+    seconds: preferredSeconds(model?.seconds ?? [], [5]),
     seed: '',
     firstFrame: '',
     lastFrame: '',
     references: [],
   }
+}
+
+/**
+ * Where the collapsed-composer preference lives.
+ *
+ * A browser-local view preference, not plugin data: it must survive closing the
+ * panel but has no business being a Host setting. Every access is guarded,
+ * because a private-mode or quota-denied store throws on read and write.
+ */
+const COMPOSER_COLLAPSED_KEY = 'agnes-studio.composer-collapsed'
+
+/**
+ * The browser's local storage, when this runtime has one.
+ *
+ * `globalThis.localStorage` is not present on every host (and is absent in the
+ * jsdom test environment); the `window` property is the fallback that exists
+ * wherever the panel actually runs. A store-less environment simply keeps the
+ * preference in memory for the session.
+ */
+function localStorageSafe(): Storage | undefined {
+  try {
+    const direct = (globalThis as { localStorage?: Storage }).localStorage
+    if (direct !== undefined) return direct
+    return (globalThis as { window?: { localStorage?: Storage } }).window?.localStorage
+  } catch {
+    return undefined
+  }
+}
+
+/** Last value written, for a runtime whose storage is unavailable or throws. */
+let memoryCollapsed: boolean | undefined
+
+/** Read the persisted preference, exported so tests can reset it. */
+export function readComposerCollapsed(): boolean {
+  try {
+    const stored = localStorageSafe()?.getItem(COMPOSER_COLLAPSED_KEY)
+    if (stored !== undefined) return stored === '1'
+  } catch {
+    // Fall through to the in-memory value.
+  }
+  // A host without local storage (or with a denied one) still remembers the
+  // choice for this page session instead of snapping back on every remount.
+  return memoryCollapsed === true
+}
+
+/** Persist the preference; exported so tests can reset the module-level value. */
+export function writeComposerCollapsed(collapsed: boolean): void {
+  memoryCollapsed = collapsed
+  try {
+    localStorageSafe()?.setItem(COMPOSER_COLLAPSED_KEY, collapsed ? '1' : '0')
+  } catch {
+    // A preference that cannot persist still works for this session.
+  }
+}
+
+/**
+ * Localized label for one generation mode.
+ *
+ * Modes are usually the three shipped ones, but a configured model may declare
+ * a custom mode. `t` falls back to the raw key (`mode.custom`), which would leak
+ * a key into the UI; showing the literal mode name is the honest fallback.
+ */
+function modeLabel(t: Translate, mode: string): string {
+  const key = `mode.${mode}`
+  const label = t(key)
+  return label === key ? mode : label
+}
+
+/**
+ * Force a re-render when the GUI locale changes.
+ *
+ * The dictionary binding `t` reads the ACTIVE locale on each call, but React
+ * has no reason to re-render the page when the user switches language. This
+ * subscribes to the locale service's revision so the same mounted panel
+ * re-projects its copy instead of keeping the language it opened with.
+ */
+function useLocaleRevision(locale: ClientLocaleLike | undefined): number {
+  const [revision, setRevision] = useState(() => locale?.getSnapshot().revision ?? 0)
+  useEffect(() => {
+    if (locale === undefined) return
+    const update = (): void => setRevision(locale.getSnapshot().revision)
+    update()
+    return locale.subscribe(update)
+  }, [locale])
+  return revision
 }
 
 /** Read one flattened parameter, when it is a plain string. */
@@ -187,34 +283,40 @@ function referenceUrlsFrom(request: GenerationRequest | undefined): string[] {
  * record written before `request` existed still gets its prompt, model, size
  * and ratio, which is what the user can reasonably re-adjust.
  */
-function imageDraftFrom(generation: Generation): ImageDraft {
+function imageDraftFrom(generation: Generation, models: readonly ModelSpec[] = BUILTIN_MODELS): ImageDraft {
   const request = generation.request?.kind === 'image' ? generation.request : undefined
-  const fallback = modelsFor('image')[0]?.id ?? ''
+  const imageModels = modelsFor(models, 'image')
+  const fallback = imageModels[0]
+  const known = imageModels.find((spec) => spec.id === generation.model)
+  const spec = imageModels.find((entry) => entry.id === (request?.model ?? generation.model)) ?? known ?? fallback
   return {
     prompt: request?.prompt ?? generation.prompt,
-    model: request?.model ?? (modelsFor('image').some((spec) => spec.id === generation.model) ? generation.model : fallback),
-    size: request?.size ?? pickOption(IMAGE_SIZES, paramString(generation, 'size'), '1K'),
-    ratio: request?.ratio ?? pickOption(IMAGE_RATIOS, paramString(generation, 'ratio'), '1:1'),
+    model: request?.model ?? known?.id ?? fallback?.id ?? '',
+    size: request?.size ?? pickOption(spec?.sizes ?? [], paramString(generation, 'size'), preferredOption(spec?.sizes ?? [], ['1K'])),
+    ratio: request?.ratio ?? pickOption(spec?.ratios ?? [], paramString(generation, 'ratio'), preferredOption(spec?.ratios ?? [], ['1:1'])),
     references: referenceUrlsFrom(request),
   }
 }
 
 /** Rebuild the video form from a stored result; same rules as the image form. */
-function videoDraftFrom(generation: Generation): VideoDraft {
+function videoDraftFrom(generation: Generation, models: readonly ModelSpec[] = BUILTIN_MODELS): VideoDraft {
   const request = generation.request?.kind === 'video' ? generation.request : undefined
-  const fallback = modelsFor('video')[0]?.id ?? ''
-  const model = request?.model ?? (modelsFor('video').some((spec) => spec.id === generation.model) ? generation.model : fallback)
-  const spec = modelsFor('video').find((entry) => entry.id === model)
+  const videoModels = modelsFor(models, 'video')
+  const fallback = videoModels[0]
+  const known = videoModels.find((spec) => spec.id === generation.model)
+  const model = request?.model ?? known?.id ?? fallback?.id ?? ''
+  const spec = videoModels.find((entry) => entry.id === model) ?? fallback
   const storedSeconds = Number(paramString(generation, 'seconds'))
-  const seconds = request?.seconds ?? (VIDEO_SECONDS.includes(storedSeconds as VideoSeconds) ? (storedSeconds as VideoSeconds) : 5)
+  const seconds = request?.seconds
+    ?? (spec?.seconds.includes(storedSeconds) === true ? storedSeconds : (spec?.seconds[0] ?? 5))
   const storedSeed = generation.params['seed']
   const seed = request?.seed ?? (typeof storedSeed === 'number' ? storedSeed : undefined)
   return {
     prompt: request?.prompt ?? generation.prompt,
     model,
-    mode: request?.mode ?? pickOption(VIDEO_MODES, paramString(generation, 'mode'), 'text'),
-    size: request?.size ?? pickOption((spec?.sizes ?? ['720P']) as readonly VideoSize[], paramString(generation, 'size'), '720P'),
-    ratio: request?.ratio ?? pickOption(VIDEO_RATIOS, paramString(generation, 'ratio'), '16:9'),
+    mode: request?.mode ?? pickOption(spec?.modes ?? [], paramString(generation, 'mode'), preferredOption(spec?.modes ?? [], ['text'])),
+    size: request?.size ?? pickOption(spec?.sizes ?? [], paramString(generation, 'size'), preferredOption(spec?.sizes ?? [], ['720P'])),
+    ratio: request?.ratio ?? pickOption(spec?.ratios ?? [], paramString(generation, 'ratio'), preferredOption(spec?.ratios ?? [], ['16:9'])),
     seconds,
     seed: seed === undefined ? '' : String(seed),
     firstFrame: request?.firstFrame ?? '',
@@ -580,7 +682,6 @@ function Segmented<T extends string>(props: {
           </button>
         ))}
       </div>
-      <span className="agnes__srOnly">{t('gallery.title')}</span>
     </div>
   )
 }
@@ -1487,14 +1588,22 @@ function VersionStack(props: {
   const current = members[index] ?? head
   const retryJobOf = (generation: Generation): RunningJob | undefined => props.retryJobs.get(generation.id)
 
-  /** One version's media, with its own retry/refining state. */
-  const mediaOf = (generation: Generation): JSX.Element => (
+  /**
+   * One version's media, with its own retry/refining state.
+   *
+   * Only the face and its two neighbours load eagerly. The old code loaded every
+   * member of a stack eagerly "so a flip is instant", which on a 20-version chain
+   * meant 20 immediately-fetched pictures — each a Host round-trip — on mount.
+   * One flip away is what actually needs to feel instant; the rest can load on
+   * first view.
+   */
+  const mediaOf = (generation: Generation, eager = false): JSX.Element => (
     <CardMedia
       t={t}
       generation={generation}
       retrying={props.retryingIds.has(generation.id)}
       retryJob={retryJobOf(generation)}
-      eager
+      eager={eager}
       onOpen={props.onOpen}
     />
   )
@@ -1820,7 +1929,7 @@ function VersionStack(props: {
                        queries. */
                     aria-hidden={distance === 0 ? undefined : 'true'}
                   >
-                    {mediaOf(member)}
+                    {mediaOf(member, Math.abs(distance) <= 1)}
                   </div>
                 )
               })}
@@ -2311,7 +2420,9 @@ function GenerationCard(props: {
 // ---------------------------------------------------------------------------
 
 /** The studio page. */
-export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
+export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
+  // Re-render on language change; the revision value itself is not read.
+  useLocaleRevision(locale)
   const [tab, setTab] = useState<Tab>('image')
   const [state, setState] = useState<StudioState | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -2338,6 +2449,21 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
    * expanded across the Host polls that rewrite every record object.
    */
   const [expandedChains, setExpandedChains] = useState<ReadonlySet<string>>(() => new Set<string>())
+  /**
+   * Whether the left composer column is collapsed.
+   *
+   * A view preference, persisted per browser so it survives re-opening the
+   * panel: someone who works mostly in the gallery should not have to re-collapse
+   * the form on every visit. Read lazily (localStorage can throw in private mode).
+   */
+  const [composerCollapsed, setComposerCollapsed] = useState<boolean>(() => readComposerCollapsed())
+  const toggleComposer = useCallback(() => {
+    setComposerCollapsed((current) => {
+      const next = !current
+      writeComposerCollapsed(next)
+      return next
+    })
+  }, [])
   /** The finished picture the current edit is based on, when the source has one. */
   const refineSeed =
     refineSource !== null && refineSource.kind === 'image' && refineSource.asset !== undefined ? refineSource : undefined
@@ -2356,6 +2482,8 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
   /** The element that opened the viewer, so closing can return focus to it. */
   const openerRef = useRef<Element | null>(null)
   const mounted = useRef(true)
+  /** The in-flight first-load request, aborted when a retry replaces it. */
+  const loadAbort = useRef<AbortController | null>(null)
 
   useEffect(() => {
     mounted.current = true
@@ -2374,19 +2502,60 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
     return next
   }, [api])
 
-  /** Load once, including the model catalog the header reports. */
-  useEffect(() => {
+  /**
+   * Load the local state first, then probe the upstream catalog in the background.
+   *
+   * The probe is an upstream HTTP call (with a 30 s ceiling) and the first paint
+   * used to wait for it: opening the panel on a slow or unreachable network
+   * showed the loading skeleton for the whole timeout even though the local
+   * history and configuration were ready immediately. The catalog probe only
+   * feeds a status hint, so it is fired separately and its result is merged in
+   * when it arrives; a failed probe never blocks the panel.
+   *
+   * Exposed as a callback so the error state can retry the SAME load: a single
+   * failed first request used to be a dead end (no retry affordance, and the
+   * polling interval only starts once something is running).
+   */
+  const initialLoad = useCallback(() => {
     const controller = new AbortController()
+    loadAbort.current?.abort()
+    loadAbort.current = controller
+    setLoadError(null)
     api
-      .state({ probeModels: true, signal: controller.signal })
+      .state({ signal: controller.signal })
       .then((next) => {
-        if (mounted.current) setState(next)
+        if (mounted.current && !controller.signal.aborted) setState(next)
       })
       .catch((cause: unknown) => {
         if (mounted.current && !controller.signal.aborted) setLoadError(messageFor(t, cause))
       })
-    return () => controller.abort()
+    // Fire-and-forget: the probe must never delay, fail, or blank the first paint.
+    void api
+      .state({ probeModels: true, signal: controller.signal })
+      .then((probed) => {
+        if (!mounted.current || controller.signal.aborted) return
+        // Merge, never replace: the fast answer may already include a running
+        // job that started while the probe was out.
+        setState((current) =>
+          current === null
+            ? probed
+            : {
+                ...current,
+                upstreamModels: probed.upstreamModels,
+                ...(probed.upstreamModelsError === undefined ? {} : { upstreamModelsError: probed.upstreamModelsError }),
+              },
+        )
+      })
+      .catch(() => {
+        // The hint is advisory; the panel already rendered without it.
+      })
+    return controller
   }, [api, t])
+
+  useEffect(() => {
+    const controller = initialLoad()
+    return () => controller.abort()
+  }, [initialLoad])
 
   /**
    * Keep polling while the Host has work in flight.
@@ -2402,13 +2571,24 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
   useEffect(() => {
     if (!hasRunning) return
     let cancelled = false
-    const timer = setInterval(() => {
-      if (cancelled) return
-      void refresh().catch(() => {
-        // A transient poll failure keeps the last known state; the next tick
-        // retries, and the records are still on the Host either way.
-      })
-    }, POLL_MS)
+    // One poll at a time. Two overlapping responses can land out of order and an
+    // older snapshot would then overwrite a newer one (a cancelled job would
+    // reappear, a settled card would flip back to "running"). Skipping a tick
+    // while one is in flight is enough: the next tick still converges.
+    let inFlight = false
+    const tick = (): void => {
+      if (cancelled || inFlight) return
+      inFlight = true
+      void refresh()
+        .catch(() => {
+          // A transient poll failure keeps the last known state; the next tick
+          // retries, and the records are still on the Host either way.
+        })
+        .finally(() => {
+          inFlight = false
+        })
+    }
+    const timer = setInterval(tick, POLL_MS)
     return () => {
       cancelled = true
       clearInterval(timer)
@@ -2504,9 +2684,12 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
     setError(null)
     setTab(generation.kind)
     setRefineSource(generation)
-    if (generation.kind === 'image') setImageDraft(imageDraftFrom(generation))
-    else setVideoDraft(videoDraftFrom(generation))
-  }, [])
+    // Rebuild against the LIVE catalog: the record may name a model that a
+    // settings change has since removed, and the form must fall back cleanly.
+    const catalog = state?.models ?? BUILTIN_MODELS
+    if (generation.kind === 'image') setImageDraft(imageDraftFrom(generation, catalog))
+    else setVideoDraft(videoDraftFrom(generation, catalog))
+  }, [state?.models])
 
   /** Cancel one running job. */
   const cancelJob = useCallback(
@@ -2606,18 +2789,56 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
     }
   }, [api, t])
 
-  /** The selected models' specs, which narrow the available controls. */
-  const imageModel = useMemo(() => modelsFor('image').find((model) => model.id === imageDraft.model), [imageDraft.model])
-  const videoModel = useMemo(() => modelsFor('video').find((model) => model.id === videoDraft.model), [videoDraft.model])
+  /**
+   * The catalog this page renders, taken from the Host's live state.
+   *
+   * The shipped table is only the pre-load default: the plugin's models are
+   * configurable in DSH settings, so the panel must never render a compiled-in
+   * list once the Host has answered. An EMPTY array is treated as "not
+   * reported" — the Host normalizes an empty catalog to the shipped one, so a
+   * real answer is never empty, and an older Host omits the field entirely.
+   */
+  const catalog = state !== null && state.models.length > 0 ? state.models : BUILTIN_MODELS
+  const imageModels = useMemo(() => modelsFor(catalog, 'image'), [catalog])
+  const videoModels = useMemo(() => modelsFor(catalog, 'video'), [catalog])
 
-  /** Keep the video size legal when the model changes (Flash is 720P only). */
+  /** The selected models' specs, which narrow the available controls. */
+  const imageModel = useMemo(() => imageModels.find((model) => model.id === imageDraft.model), [imageModels, imageDraft.model])
+  const videoModel = useMemo(() => videoModels.find((model) => model.id === videoDraft.model), [videoModels, videoDraft.model])
+
+  /**
+   * Keep the drafts legal against the live catalog.
+   *
+   * This runs after the first state answer and after a settings save removes or
+   * reorders models: an id or a size the current model no longer declares would
+   * otherwise be sent and refused, and the user would see a validation error for
+   * a value they never picked.
+   */
   useEffect(() => {
-    if (videoModel === undefined) return
-    if (!videoModel.sizes.includes(videoDraft.size)) {
-      const fallback = videoModel.sizes[0] as VideoSize | undefined
-      if (fallback !== undefined) setVideoDraft((draft) => ({ ...draft, size: fallback }))
-    }
-  }, [videoModel, videoDraft.size])
+    if (imageModels.length === 0) return
+    setImageDraft((draft) => {
+      const spec = imageModels.find((model) => model.id === draft.model) ?? imageModels[0]
+      if (spec === undefined) return draft
+      const size = spec.sizes.includes(draft.size) ? draft.size : preferredOption(spec.sizes, ['1K'])
+      const ratio = spec.ratios.includes(draft.ratio) ? draft.ratio : preferredOption(spec.ratios, ['1:1'])
+      if (spec.id === draft.model && size === draft.size && ratio === draft.ratio) return draft
+      return { ...draft, model: spec.id, size, ratio }
+    })
+  }, [imageModels])
+
+  useEffect(() => {
+    if (videoModels.length === 0) return
+    setVideoDraft((draft) => {
+      const spec = videoModels.find((model) => model.id === draft.model) ?? videoModels[0]
+      if (spec === undefined) return draft
+      const size = spec.sizes.includes(draft.size) ? draft.size : preferredOption(spec.sizes, ['720P'])
+      const ratio = spec.ratios.includes(draft.ratio) ? draft.ratio : preferredOption(spec.ratios, ['16:9'])
+      const mode = spec.modes.includes(draft.mode) ? draft.mode : preferredOption(spec.modes, ['text'])
+      const seconds = spec.seconds.includes(draft.seconds) ? draft.seconds : preferredSeconds(spec.seconds, [5])
+      if (spec.id === draft.model && size === draft.size && ratio === draft.ratio && mode === draft.mode && seconds === draft.seconds) return draft
+      return { ...draft, model: spec.id, size, ratio, mode, seconds }
+    })
+  }, [videoModels])
 
   const generations = state?.generations ?? []
   const filtered = useMemo(
@@ -2720,14 +2941,14 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
   const imageDimension = expectedDimensions('image', imageDraft.size, imageDraft.ratio)
   const videoDimension = expectedDimensions('video', videoDraft.size, videoDraft.ratio)
 
-  const imageSizeOptions: Option<ImageSize>[] = IMAGE_SIZES.map((size) => ({ value: size, label: size }))
-  const imageRatioOptions: Option<ImageRatio>[] = IMAGE_RATIOS.map((ratio) => ({ value: ratio, label: ratio }))
-  const videoSizeOptions: Option<VideoSize>[] = ((videoModel?.sizes ?? ['720P']) as readonly VideoSize[]).map((size) => ({ value: size, label: size }))
-  const videoRatioOptions: Option<VideoRatio>[] = VIDEO_RATIOS.map((ratio) => ({ value: ratio, label: ratio }))
-  const videoSecondsOptions: Option<string>[] = VIDEO_SECONDS.map((seconds) => ({ value: String(seconds), label: `${String(seconds)}s` }))
-  const videoModeOptions: Option<VideoMode>[] = ((videoModel?.modes ?? ['text']) as readonly VideoMode[]).map((mode) => ({
+  const imageSizeOptions: Option<ImageSize>[] = (imageModel?.sizes ?? IMAGE_SIZES).map((size) => ({ value: size, label: size }))
+  const imageRatioOptions: Option<ImageRatio>[] = (imageModel?.ratios ?? IMAGE_RATIOS).map((ratio) => ({ value: ratio, label: ratio }))
+  const videoSizeOptions: Option<VideoSize>[] = (videoModel?.sizes ?? VIDEO_SIZES).map((size) => ({ value: size, label: size }))
+  const videoRatioOptions: Option<VideoRatio>[] = (videoModel?.ratios ?? VIDEO_RATIOS).map((ratio) => ({ value: ratio, label: ratio }))
+  const videoSecondsOptions: Option<string>[] = (videoModel?.seconds ?? VIDEO_SECONDS).map((seconds) => ({ value: String(seconds), label: `${String(seconds)}s` }))
+  const videoModeOptions: Option<VideoMode>[] = (videoModel?.modes ?? VIDEO_MODES).map((mode) => ({
     value: mode,
-    label: t(`mode.${mode}`),
+    label: modeLabel(t, mode),
   }))
 
   /** The status pill: configuration state in one glance, detail on hover. */
@@ -2782,9 +3003,25 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
         </div>
       ) : null}
 
-      <div className="agnes__body">
-        <section className="agnes__composer" aria-label={tab === 'image' ? t('tab.image') : t('tab.video')}>
-          <div className="agnes__composerScroll">
+      <div className={composerCollapsed ? 'agnes__body agnes__body--collapsed' : 'agnes__body'}>
+        <section className={composerCollapsed ? 'agnes__composer agnes__composer--collapsed' : 'agnes__composer'} aria-label={tab === 'image' ? t('tab.image') : t('tab.video')}>
+          {composerCollapsed ? (
+            <div className="agnes__rail">
+              <button
+                type="button"
+                className="agnes__railToggle"
+                aria-expanded={false}
+                aria-label={t('composer.expand')}
+                title={t('composer.expand')}
+                onClick={toggleComposer}
+              >
+                <IconArrowRight />
+              </button>
+              <span className="agnes__railLabel">{t('title')}</span>
+            </div>
+          ) : (
+          <>
+          <div className="agnes__composerTop">
           <div className="agnes__tabs" role="tablist" aria-label={t('title')}>
             <button
               type="button"
@@ -2811,6 +3048,19 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
               {t('tab.video')}
             </button>
           </div>
+          <button
+            type="button"
+            className="agnes__iconBtn agnes__composerToggle"
+            aria-expanded={true}
+            aria-label={t('composer.collapse')}
+            title={t('composer.collapse')}
+            onClick={toggleComposer}
+          >
+            <IconArrowLeft />
+          </button>
+          </div>
+
+          <div className="agnes__composerScroll">
 
           {error !== null ? (
             <div className="agnes__error" role="alert">
@@ -2916,10 +3166,10 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
                 label={t('form.model')}
                 value={imageDraft.model}
                 disabled={disabled}
-                options={modelsFor('image').map((model) => ({ value: model.id, label: model.label }))}
+                options={imageModels.map((model) => ({ value: model.id, label: model.label }))}
                 onChange={(value) => setImageDraft({ ...imageDraft, model: value })}
               />
-              {imageModel === undefined ? null : <span className="agnes__hint">{imageModel.note}</span>}
+              {imageModel === undefined ? <span className="agnes__hint agnes__hint--warn">{t('form.noModel')}</span> : <span className="agnes__hint">{imageModel.note}</span>}
 
               <Segmented
                 t={t}
@@ -2971,10 +3221,10 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
                 label={t('form.model')}
                 value={videoDraft.model}
                 disabled={disabled}
-                options={modelsFor('video').map((model) => ({ value: model.id, label: model.label }))}
+                options={videoModels.map((model) => ({ value: model.id, label: model.label }))}
                 onChange={(value) => setVideoDraft({ ...videoDraft, model: value })}
               />
-              {videoModel === undefined ? null : <span className="agnes__hint">{videoModel.note}</span>}
+              {videoModel === undefined ? <span className="agnes__hint agnes__hint--warn">{t('form.noModel')}</span> : <span className="agnes__hint">{videoModel.note}</span>}
 
               <Segmented
                 t={t}
@@ -3083,7 +3333,7 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
             <button
               type="button"
               className="agnes__button agnes__button--primary"
-              disabled={disabled || state?.configured === false}
+              disabled={disabled || state?.configured === false || (tab === 'image' ? imageModel === undefined : videoModel === undefined)}
               onClick={tab === 'image' ? submitImage : submitVideo}
             >
               <IconSpark />
@@ -3101,6 +3351,8 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
               {tab === 'image' ? t('hint.imageFast') : t('hint.videoSlow')}
             </span>
           </div>
+          </>
+          )}
         </section>
 
         <section className="agnes__gallery" aria-label={t('gallery.title')}>
@@ -3149,6 +3401,12 @@ export function StudioPage({ api, t }: StudioPageProps): JSX.Element {
                 <IconFrame />
               </span>
               <span className="agnes__emptyTitle">{loadError ?? t('gallery.loading')}</span>
+              {loadError !== null ? (
+                <button type="button" className="agnes__button" onClick={() => { initialLoad() }}>
+                  <IconReset />
+                  {t('gallery.retry')}
+                </button>
+              ) : null}
             </div>
           ) : filtered.length === 0 && placeholders.length === 0 ? (
             <div className="agnes__empty">

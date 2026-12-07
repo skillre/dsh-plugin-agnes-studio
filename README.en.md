@@ -71,8 +71,9 @@ so a finished video card offers download and delete only. A failed video can sti
 the npm package name (e.g. `@skillre/dsh-plugin-agnes-studio@0.1.0`); before publication an absolute
 path to a built `.tgz` works if the target client accepts that source.
 
-After installing, check **Plugins → this plugin → configuration** that `enableTools` is on (the
-default), and the sidebar entry appears.
+After installing, the sidebar entry appears. The **model catalog** is configured in
+**Settings → Agnes Studio** (the plugin's own page); advanced options (`enableTools`, timeouts,
+retries) remain editable through the plugin row's `config`.
 
 ### Configure the API key
 
@@ -87,6 +88,25 @@ rotated key takes effect without a restart:
 Create a free key at <https://platform.agnes-ai.com> (no card required). The key is used on the Host
 only: it is never sent to the browser and never written into a generation record.
 
+### Configure the model catalog (DSH Settings)
+
+The model list is no longer hard-coded. Open **Settings → Agnes Studio** (the plugin's own settings
+page, not the JSON config of its plugin row) and add, edit or remove models. Each entry declares:
+
+| Field | Meaning |
+|---|---|
+| Model ID | The `model` value sent to the Agnes API; must match upstream |
+| Kind | `image` or `video` |
+| Label / note | Text shown in the panel's model picker and under the form |
+| Sizes / ratios | Comma separated, e.g. `1K, 2K` / `1:1, 16:9` |
+| Modes / durations | Video only, e.g. `text, keyframe` / `4, 5, 6, 8` |
+| Max reference images | How many reference images one request may carry |
+| Reference video / audio | Video only: whether the model accepts that reference kind |
+
+Saving takes effect **immediately without restarting the plugin**: running generations keep running,
+and the panel picker plus the `agnes_image` / `agnes_video` tools both switch to the new catalog.
+An empty list (or Reset) uses the five built-in models. A read-only profile is reported in the page.
+
 ## Configuration
 
 All keys are optional and override the row's `config`:
@@ -98,6 +118,7 @@ All keys are optional and override the row's `config`:
 | `apiKeyEnv` | `AGNES_API_KEY` | Environment fallback when the credential is empty |
 | `dataDir` | `''` → `$DSH_HOME/agnes-studio` | Generation index and media directory (owned by this plugin) |
 | `enableTools` | `true` | Register the `agnes_image` / `agnes_video` tools |
+| `models` | `[]` → the five built-in models | Model catalog (**prefer Settings → Agnes Studio**); an empty array means the built-in catalog |
 | `historyLimit` | `200` | How many generations to keep; oldest are evicted with their files |
 | `imageTimeoutMs` | `360000` | Image timeout (upstream recommends 60–360 s) |
 | `videoTimeoutMs` | `900000` | Whole video task timeout, including queue wait |

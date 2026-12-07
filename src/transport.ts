@@ -15,7 +15,7 @@
 
 import { z } from 'zod'
 import { StudioError } from './errors.js'
-import { ENDPOINT, MEDIA_PATH, mediaIdFrom } from './types.js'
+import { ENDPOINT, MAX_CONFIGURED_MODELS, MAX_MODEL_IMAGES, MEDIA_PATH, mediaIdFrom } from './types.js'
 import type { StudioRequest, StudioResult } from './types.js'
 import type { StudioRuntime } from './runtime.js'
 
@@ -68,8 +68,11 @@ const imageRequestSchema = z
     kind: z.literal('image'),
     prompt: z.string().min(1).max(4000),
     model: z.string().min(1).max(120),
-    size: z.enum(['1K', '2K', '3K', '4K']),
-    ratio: z.enum(['1:1', '3:4', '4:3', '16:9', '9:16', '2:3', '3:2', '21:9']),
+    // Sizes and ratios are configurable per model, so the fence only checks that
+    // a value exists; agnes.validateRequest refuses one the catalog does not
+    // declare, with the accepted set in the message.
+    size: z.string().min(1).max(64),
+    ratio: z.string().min(1).max(64),
     references: z.array(referenceSchema).max(12),
   })
   .strict()
@@ -79,12 +82,29 @@ const videoRequestSchema = z
     kind: z.literal('video'),
     prompt: z.string().min(1).max(4000),
     model: z.string().min(1).max(120),
-    mode: z.enum(['text', 'keyframe', 'reference']),
-    size: z.enum(['720P', '1080P', '1K', '2K']),
-    ratio: z.enum(['21:9', '16:9', '4:3', '1:1', '3:4', '9:16']),
-    seconds: z.number().int().min(4).max(12),
+    mode: z.string().min(1).max(64),
+    size: z.string().min(1).max(64),
+    ratio: z.string().min(1).max(64),
+    seconds: z.number().int().min(1).max(60),
     seed: z.number().int().min(0).optional(),
     references: z.array(referenceSchema).max(12),
+  })
+  .strict()
+
+/** One model entry a Settings page may save. */
+const modelConfigSchema = z
+  .object({
+    id: z.string().min(1).max(120),
+    kind: z.enum(['image', 'video']),
+    label: z.string().max(200),
+    note: z.string().max(2000),
+    sizes: z.array(z.string().min(1).max(64)).max(32),
+    ratios: z.array(z.string().min(1).max(64)).max(32),
+    modes: z.array(z.string().min(1).max(64)).max(16),
+    seconds: z.array(z.number().int().min(1).max(60)).max(60),
+    maxImages: z.number().int().min(0).max(MAX_MODEL_IMAGES),
+    supportsVideoReference: z.boolean(),
+    supportsAudioReference: z.boolean(),
   })
   .strict()
 
@@ -100,6 +120,11 @@ const requestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('optimize'), prompt: z.string().min(1).max(4000), kind: z.enum(['image', 'video']) }).strict(),
   z.object({ action: z.literal('delete'), id: z.string().min(1).max(128) }).strict(),
   z.object({ action: z.literal('clear') }).strict(),
+  z.object({ action: z.literal('models') }).strict(),
+  // `null` and `[]` both mean "use the shipped catalog"; an array replaces it.
+  // An empty array is accepted so a page that removed every row behaves like
+  // Reset instead of failing a save with a schema message the user cannot act on.
+  z.object({ action: z.literal('saveModels'), models: z.array(modelConfigSchema).max(MAX_CONFIGURED_MODELS).nullable() }).strict(),
 ])
 
 /** A JSON response with no-store caching; state is always live. */
@@ -167,6 +192,13 @@ async function dispatch(runtime: StudioRuntime, request: StudioRequest, signal: 
     case 'clear': {
       await runtime.clear()
       return { state: await runtime.state() }
+    }
+    case 'models': {
+      return { state: await runtime.state(), models: await runtime.modelsConfig() }
+    }
+    case 'saveModels': {
+      const models = await runtime.saveModels(request.models)
+      return { state: await runtime.state(), models }
     }
   }
 }

@@ -19,6 +19,7 @@ import type { ClientContext, Disposer } from './contracts.js'
 import { en, NAMESPACE, zh } from './text.js'
 import type { Translate } from './text.js'
 import { SidebarGlyph, StudioPage } from './view.js'
+import { AgnesSettingsPage, SettingsIcon } from './settings.js'
 import { PANEL_ID } from '../types.js'
 
 /** Services this module cannot run without. */
@@ -27,6 +28,11 @@ export const inject = ['slots', 'locale', 'connection']
 /** The sidebar entry slot (list) and the centre column slot (keyed). */
 const SIDEBAR_SLOT = 'sidebar.panellist'
 const MAIN_SLOT = 'main'
+/** The DSH Settings page list, and its optional icon list addressed by section id. */
+const SETTINGS_SLOT = 'settings.section'
+const SETTINGS_ICON_SLOT = 'settings.section.icon'
+/** Nav position: after the shipped sections and the other skillre plugins. */
+const SETTINGS_ORDER = 33
 
 /**
  * Register the plugin's dictionaries for both shipped locales.
@@ -78,5 +84,30 @@ export function apply(ctx: ClientContext): void {
         ctx.slots.register({ name: MAIN_SLOT, key: PANEL_ID }, () => <StudioPage api={api} locale={ctx.locale} t={t} />),
       ),
     'skillre-agnes-studio studio page',
+  )
+
+  // Configuration lives in DSH Settings, as its own section: the model catalog
+  // and the key state are plugin configuration, not creation tools. The Host
+  // suppresses the schema-derived auto page for this row in `apply`.
+  ctx.effect(
+    () =>
+      ctx.slots.inject(SETTINGS_SLOT, () =>
+        ctx.slots.register(
+          { name: SETTINGS_SLOT, id: PANEL_ID, order: SETTINGS_ORDER, label: () => t('settings.nav') },
+          () => <AgnesSettingsPage api={api} t={t} locale={ctx.locale} />,
+        ),
+      ),
+    'skillre-agnes-studio settings section',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.slots.inject(SETTINGS_ICON_SLOT, () =>
+        ctx.slots.register(
+          { name: SETTINGS_ICON_SLOT, id: PANEL_ID, order: SETTINGS_ORDER },
+          ({ size, active }: { size: number; active: boolean }) => <SettingsIcon size={size} active={active} />,
+        ),
+      ),
+    'skillre-agnes-studio settings icon',
   )
 }

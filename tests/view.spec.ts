@@ -11,14 +11,28 @@
 import { createElement } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { StudioPage, SidebarGlyph, stepIndex } from '../src/client/view.js'
+import { StudioPage, SidebarGlyph, stepIndex, writeComposerCollapsed } from '../src/client/view.js'
+import { AgnesSettingsPage } from '../src/client/settings.js'
 import { dictFor, NAMESPACE, zh } from '../src/client/text.js'
 import type { ClientApi } from '../src/client/api.js'
-import type { Generation, MediaKind, StudioState } from '../src/types.js'
+import { BUILTIN_MODELS, type Generation, type MediaKind, type StudioState } from '../src/types.js'
+
+/** The catalog the fake Host reports: the shipped one unless a test overrides it. */
+const MODELS = BUILTIN_MODELS
 
 /** Every render starts from an empty document so queries cannot match a previous panel. */
 afterEach(() => {
   cleanup()
+  // The collapsed-composer preference is persisted; a test must not inherit it.
+  try {
+    globalThis.localStorage?.clear()
+    globalThis.window?.localStorage?.clear()
+  } catch {
+    // A store-less environment is fine; there is nothing to clear.
+  }
+  // The panel keeps an in-memory fallback when storage is unavailable; reset it
+  // so a collapsed state cannot leak into the next test.
+  writeComposerCollapsed(false)
 })
 
 /** A translate function backed by the real Chinese dictionary. */
@@ -40,6 +54,8 @@ function fakeApi(state: Partial<StudioState> = {}): {
     configured: true,
     keySource: 'credential',
     baseUrl: 'https://apihub.agnes-ai.com/v1',
+    models: MODELS,
+    modelsCustom: false,
     upstreamModels: ['agnes-image-2.5-flash'],
     generations: [],
     running: [],
@@ -77,6 +93,8 @@ function fakeApi(state: Partial<StudioState> = {}): {
     },
     remove: async () => full,
     clear: async () => full,
+    models: async () => ({ models: MODELS, builtin: MODELS, custom: false, writable: true }),
+    saveModels: async () => ({ models: MODELS, builtin: MODELS, custom: false, writable: true }),
   }
   return { api, generated, retried, retryAll, optimized }
 }
@@ -93,6 +111,115 @@ function renderPanel(state: Partial<StudioState> = {}) {
   )
   return { ...view, api, generated, retried, retryAll, optimized }
 }
+
+describe('collapsible composer column', () => {
+  it('collapses to a labelled rail and expands back', async () => {
+    renderPanel()
+    await screen.findByText(translate('gallery.empty'))
+    fireEvent.click(screen.getByRole('button', { name: translate('composer.collapse') }))
+    // The form itself is gone; the rail still offers a way back.
+    expect(screen.queryByRole('tab', { name: translate('tab.image') })).toBeNull()
+    const expand = screen.getByRole('button', { name: translate('composer.expand') })
+    expect(expand.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(expand)
+    expect(screen.getByRole('tab', { name: translate('tab.image') })).toBeTruthy()
+  })
+
+  it('remembers the collapsed state across mounts', async () => {
+    const first = renderPanel()
+    await screen.findByText(translate('gallery.empty'))
+    fireEvent.click(screen.getByRole('button', { name: translate('composer.collapse') }))
+    first.unmount()
+    renderPanel()
+    expect(await screen.findByRole('button', { name: translate('composer.expand') })).toBeTruthy()
+  })
+})
+
+describe('configured model catalog', () => {
+  const customCatalog = [
+    {
+      id: 'host-image',
+      kind: 'image' as const,
+      label: 'Host image',
+      note: 'configured by the user',
+      sizes: ['512'],
+      ratios: ['1:1'],
+      modes: [],
+      seconds: [],
+      maxImages: 3,
+      supportsVideoReference: false,
+      supportsAudioReference: false,
+    },
+    {
+      id: 'host-video',
+      kind: 'video' as const,
+      label: 'Host video',
+      note: '',
+      sizes: ['480P'],
+      ratios: ['16:9'],
+      modes: ['text'],
+      seconds: [3],
+      maxImages: 1,
+      supportsVideoReference: false,
+      supportsAudioReference: false,
+    },
+  ]
+
+  it('renders the models the Host reports instead of a compiled-in list', async () => {
+    renderPanel({ models: customCatalog, modelsCustom: true })
+    expect(await screen.findByText('Host image')).toBeTruthy()
+    // The shipped ids are gone: the Host's catalog is the only source.
+    expect(screen.queryByRole('option', { name: /Agnes Image 2.5 Flash/ })).toBeNull()
+    expect(screen.getByRole('option', { name: 'Host image' })).toBeTruthy()
+  })
+
+  it('disables submit and explains when a capability has no model', async () => {
+    renderPanel({ models: [customCatalog[1]!], modelsCustom: true })
+    expect(await screen.findByText(translate('form.noModel'))).toBeTruthy()
+    const submit = screen.getByRole('button', { name: translate('form.submitImage') })
+    expect((submit as HTMLButtonElement).disabled).toBe(true)
+  })
+})
+
+describe('settings page', () => {
+  it('lists the catalog and saves an edited row through the Host', async () => {
+    const { api } = fakeApi()
+    const saved: unknown[] = []
+    api.saveModels = async (models) => {
+      saved.push(models)
+      return { models: MODELS, builtin: MODELS, custom: true, writable: true }
+    }
+    render(createElement(AgnesSettingsPage, { api, t: translate }))
+    expect(await screen.findByText(translate('settings.title'))).toBeTruthy()
+    expect(screen.getByText(translate('settings.group.image'))).toBeTruthy()
+    expect(screen.getByText(translate('settings.group.video'))).toBeTruthy()
+
+    // Edit the first model id, then save: the edit must reach the Host as a
+    // complete catalog entry, not as a partial patch.
+    const idInputs = screen.getAllByDisplayValue('agnes-image-2.5-flash')
+    fireEvent.change(idInputs[0]!, { target: { value: 'renamed-image' } })
+    fireEvent.click(screen.getByRole('button', { name: translate('settings.save') }))
+    await waitFor(() => expect(saved).toHaveLength(1))
+    const entries = saved[0] as Array<{ id: string }>
+    expect(entries.map((entry) => entry.id)).toContain('renamed-image')
+  })
+
+  it('blocks a save with an empty size list before calling the Host', async () => {
+    const { api } = fakeApi()
+    const saved: unknown[] = []
+    api.saveModels = async (models) => {
+      saved.push(models)
+      return { models: MODELS, builtin: MODELS, custom: true, writable: true }
+    }
+    render(createElement(AgnesSettingsPage, { api, t: translate }))
+    await screen.findByText(translate('settings.title'))
+    const sizesInput = screen.getAllByDisplayValue('1K, 2K, 3K, 4K')[0]!
+    fireEvent.change(sizesInput, { target: { value: '' } })
+    fireEvent.click(screen.getByRole('button', { name: translate('settings.save') }))
+    expect(await screen.findByText(translate('settings.invalid'))).toBeTruthy()
+    expect(saved).toHaveLength(0)
+  })
+})
 
 describe('sidebar glyph', () => {
   it('renders an svg that inherits the current color', () => {
@@ -425,13 +552,20 @@ describe('studio panel', () => {
     const running = [{ id: 'job-1', kind: 'image' as const, prompt: 'slow', model: 'm', startedAt: new Date().toISOString() }]
     const api: ClientApi = {
       ...fakeApi().api,
-      state: async () => {
+      state: async (options) => {
+        // The background catalog probe must not count as a poll (and must not
+        // settle the running job it does not own).
+        if (options?.probeModels === true) {
+          return { configured: true, keySource: 'credential' as const, baseUrl: '', models: MODELS, modelsCustom: false, upstreamModels: [], generations: [], running }
+        }
         polls += 1
         // The second poll reports the job finished.
         return {
           configured: true,
           keySource: 'credential',
           baseUrl: '',
+          models: MODELS,
+          modelsCustom: false,
           upstreamModels: [],
           generations: [],
           running: polls >= 2 ? [] : running,
@@ -1008,6 +1142,8 @@ describe('version stack', () => {
       configured: true,
       keySource: 'credential',
       baseUrl: '',
+      models: MODELS,
+      modelsCustom: false,
       upstreamModels: [],
       generations: [v2],
       running: [],

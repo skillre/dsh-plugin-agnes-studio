@@ -13,9 +13,13 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { IMAGE_PARAMETERS, OUTPUT_SCHEMA, VIDEO_PARAMETERS } from '../src/tools.js'
+import { imageParameters, OUTPUT_SCHEMA, videoParameters } from '../src/tools.js'
 import { imageRequestFrom, videoRequestFrom } from '../src/tools.js'
-import { modelsFor, IMAGE_RATIOS, IMAGE_SIZES, VIDEO_RATIOS, VIDEO_SECONDS } from '../src/types.js'
+import { BUILTIN_MODELS, IMAGE_RATIOS, IMAGE_SIZES, VIDEO_RATIOS, VIDEO_SECONDS, modelsFor } from '../src/types.js'
+
+/** The schemas registered for the shipped catalog. */
+const IMAGE_PARAMETERS = imageParameters(BUILTIN_MODELS)
+const VIDEO_PARAMETERS = videoParameters(BUILTIN_MODELS)
 
 /**
  * The structural subset DSH enforces, re-implemented for the offline path.
@@ -97,11 +101,11 @@ describe('tool schemas are valid raw JSON Schema', () => {
 
 describe('tool schemas match the capability table', () => {
   it('offers exactly the image models the plugin ships', () => {
-    expect(property(IMAGE_PARAMETERS, 'model')['enum']).toEqual(modelsFor('image').map((model) => model.id))
+    expect(property(IMAGE_PARAMETERS, 'model')['enum']).toEqual(modelsFor(BUILTIN_MODELS, 'image').map((model) => model.id))
   })
 
   it('offers exactly the video models the plugin ships', () => {
-    expect(property(VIDEO_PARAMETERS, 'model')['enum']).toEqual(modelsFor('video').map((model) => model.id))
+    expect(property(VIDEO_PARAMETERS, 'model')['enum']).toEqual(modelsFor(BUILTIN_MODELS, 'video').map((model) => model.id))
   })
 
   it('offers every documented size and ratio', () => {
@@ -121,10 +125,55 @@ describe('tool schemas match the capability table', () => {
 
 describe('tool argument mapping still works after the schema change', () => {
   it('builds an image request from the tool arguments', () => {
-    expect(imageRequestFrom({ prompt: 'a red apple' })).toMatchObject({ kind: 'image', size: '1K', ratio: '1:1' })
+    expect(imageRequestFrom({ prompt: 'a red apple' }, BUILTIN_MODELS)).toMatchObject({ kind: 'image', size: '1K', ratio: '1:1' })
   })
 
   it('builds a video request from the tool arguments', () => {
-    expect(videoRequestFrom({ prompt: 'a cat' })).toMatchObject({ kind: 'video', mode: 'text', seconds: 5 })
+    expect(videoRequestFrom({ prompt: 'a cat' }, BUILTIN_MODELS)).toMatchObject({ kind: 'video', mode: 'text', seconds: 5 })
+  })
+})
+
+describe('a configured catalog drives the tool schemas', () => {
+  const catalog = [
+    {
+      id: 'my-image-1',
+      kind: 'image' as const,
+      label: 'Mine',
+      note: '',
+      sizes: ['512', '1024'],
+      ratios: ['1:1'],
+      modes: [],
+      seconds: [],
+      maxImages: 3,
+      supportsVideoReference: false,
+      supportsAudioReference: false,
+    },
+    {
+      id: 'my-video-1',
+      kind: 'video' as const,
+      label: 'Mine video',
+      note: '',
+      sizes: ['480P'],
+      ratios: ['16:9'],
+      modes: ['text'],
+      seconds: [3, 6],
+      maxImages: 2,
+      supportsVideoReference: false,
+      supportsAudioReference: false,
+    },
+  ]
+
+  it('offers exactly the configured ids and declared values', () => {
+    const image = imageParameters(catalog)
+    const video = videoParameters(catalog)
+    expect(property(image, 'model')['enum']).toEqual(['my-image-1'])
+    expect(property(image, 'size')['enum']).toEqual(['512', '1024'])
+    expect(property(video, 'model')['enum']).toEqual(['my-video-1'])
+    expect(property(video, 'seconds')['enum']).toEqual([3, 6])
+  })
+
+  it('follows the chosen model defaults instead of the shipped ones', () => {
+    expect(imageRequestFrom({ prompt: 'x' }, catalog)).toMatchObject({ model: 'my-image-1', size: '512', ratio: '1:1' })
+    expect(videoRequestFrom({ prompt: 'x' }, catalog)).toMatchObject({ model: 'my-video-1', size: '480P', seconds: 3 })
   })
 })
