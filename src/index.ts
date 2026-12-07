@@ -430,6 +430,7 @@ export function apply(ctx: Context, rawConfig: Partial<StudioConfig> = {}): void
       list: async () => (await storeReady).list(),
       append: async (generation, bytes, mediaType) => (await storeReady).append(generation, bytes, mediaType),
       remove: async (id) => (await storeReady).remove(id),
+      removeMany: async (ids) => (await storeReady).removeMany(ids),
       clear: async () => (await storeReady).clear(),
       readMedia: async (id) => (await storeReady).readMedia(id),
       mediaPath: async (id) => (await storeReady).mediaPath(id),

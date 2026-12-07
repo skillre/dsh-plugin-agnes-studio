@@ -102,6 +102,8 @@ export interface StudioRuntime {
   cancel(id: string): boolean
   optimize(request: OptimizeRequest, options?: { signal?: AbortSignal }): Promise<string>
   remove(id: string): Promise<boolean>
+  /** Remove several records at once; returns how many existed. */
+  removeMany(ids: readonly string[]): Promise<number>
   clear(): Promise<number>
   readMedia(id: string): Promise<{ bytes: Uint8Array; mediaType: string } | undefined>
   mediaPath(id: string): Promise<string | undefined>
@@ -669,6 +671,10 @@ export function createRuntime(deps: RuntimeDeps): StudioRuntime {
 
     async remove(id) {
       return deps.store.remove(id)
+    },
+
+    async removeMany(ids) {
+      return deps.store.removeMany(ids)
     },
 
     async clear() {

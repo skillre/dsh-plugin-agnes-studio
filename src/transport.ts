@@ -18,6 +18,7 @@ import { StudioError } from './errors.js'
 import {
   ENDPOINT,
   MAX_CONFIGURED_MODELS,
+  MAX_DELETE_IDS,
   MAX_MODEL_IMAGES,
   MAX_MODELS_PER_PROVIDER,
   MAX_PROVIDERS,
@@ -168,6 +169,8 @@ const requestSchema = z.discriminatedUnion('action', [
   z.object({ action: z.literal('cancel'), id: z.string().min(1).max(128) }).strict(),
   z.object({ action: z.literal('optimize'), prompt: z.string().min(1).max(4000), kind: z.enum(['image', 'video']) }).strict(),
   z.object({ action: z.literal('delete'), id: z.string().min(1).max(128) }).strict(),
+  // The multi-select deletion: one request so the index is written once.
+  z.object({ action: z.literal('deleteMany'), ids: z.array(z.string().min(1).max(128)).min(1).max(MAX_DELETE_IDS) }).strict(),
   z.object({ action: z.literal('clear') }).strict(),
   z.object({ action: z.literal('models') }).strict(),
   // `null` and `[]` both mean "use the shipped catalog"; an array replaces it.
@@ -247,6 +250,10 @@ async function dispatch(runtime: StudioRuntime, request: StudioRequest, signal: 
     }
     case 'delete': {
       await runtime.remove(request.id)
+      return { state: await runtime.state() }
+    }
+    case 'deleteMany': {
+      await runtime.removeMany(request.ids)
       return { state: await runtime.state() }
     }
     case 'clear': {

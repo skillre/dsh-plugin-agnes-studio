@@ -117,6 +117,7 @@ function fakeApi(state: Partial<StudioState> = {}): {
   retried: string[]
   retryAll: boolean[]
   optimized: { prompt: string; kind: MediaKind }[]
+  removedMany: string[][]
 } {
   const full: StudioState = {
     configured: true,
@@ -135,6 +136,8 @@ function fakeApi(state: Partial<StudioState> = {}): {
   /** Whether each retry asked the Host for the continuous loop. */
   const retryAll: boolean[] = []
   const optimized: { prompt: string; kind: MediaKind }[] = []
+  /** The id lists each bulk deletion carried. */
+  const removedMany: string[][] = []
   const api: ClientApi = {
     state: async () => full,
     // The Host answers a start by registering a job; the panel then polls.
@@ -160,6 +163,10 @@ function fakeApi(state: Partial<StudioState> = {}): {
       return `${prompt} —— 具体、高清、自然光线`
     },
     remove: async () => full,
+    removeMany: async (ids) => {
+      removedMany.push([...ids])
+      return { ...full, generations: full.generations.filter((generation) => !ids.includes(generation.id)) }
+    },
     clear: async () => full,
     models: async () => ({ models: MODELS, builtin: MODELS, custom: false, writable: true }),
     saveModels: async () => ({ models: MODELS, builtin: MODELS, custom: false, writable: true }),
@@ -168,12 +175,12 @@ function fakeApi(state: Partial<StudioState> = {}): {
     setProviderKey: async () => PROVIDERS,
     testProvider: async () => ({ ok: true, checks: [] }),
   }
-  return { api, generated, retried, retryAll, optimized }
+  return { api, generated, retried, retryAll, optimized, removedMany }
 }
 
 /** Render the panel with a fake API. */
 function renderPanel(state: Partial<StudioState> = {}) {
-  const { api, generated, retried, retryAll, optimized } = fakeApi(state)
+  const { api, generated, retried, retryAll, optimized, removedMany } = fakeApi(state)
   const view = render(
     createElement(StudioPage, {
       api,
@@ -181,16 +188,19 @@ function renderPanel(state: Partial<StudioState> = {}) {
       t: translate,
     }),
   )
-  return { ...view, api, generated, retried, retryAll, optimized }
+  return { ...view, api, generated, retried, retryAll, optimized, removedMany }
 }
 
 describe('collapsible composer column', () => {
-  it('collapses to a labelled rail and expands back', async () => {
-    renderPanel()
+  it('collapses the column away and reopens from the gallery header', async () => {
+    const { container } = renderPanel()
     await screen.findByText(translate('gallery.empty'))
     fireEvent.click(screen.getByRole('button', { name: translate('composer.collapse') }))
-    // The form itself is gone; the rail still offers a way back.
+    // The form itself is gone, and no 44px rail is left behind: the gallery owns
+    // the full width. The one way back is the expand button in its header.
     expect(screen.queryByRole('tab', { name: translate('tab.image') })).toBeNull()
+    expect(container.querySelector('.agnes__rail')).toBeNull()
+    expect(container.querySelector('.agnes__composer')).toBeNull()
     const expand = screen.getByRole('button', { name: translate('composer.expand') })
     expect(expand.getAttribute('aria-expanded')).toBe('false')
     fireEvent.click(expand)
@@ -204,6 +214,86 @@ describe('collapsible composer column', () => {
     first.unmount()
     renderPanel()
     expect(await screen.findByRole('button', { name: translate('composer.expand') })).toBeTruthy()
+  })
+})
+
+describe('multi-select deletion', () => {
+  /** One stored image, so a card is one checkbox in pick mode. */
+  const generation = (id: string, prompt: string, extra: Partial<Generation> = {}): Generation => ({
+    id,
+    kind: 'image',
+    status: 'succeeded',
+    model: 'agnes-image-2.5-flash',
+    prompt,
+    params: {},
+    createdAt: '2026-11-11T00:00:00.000Z',
+    asset: { src: `/api/agnes-studio/media/${id}`, mediaType: 'image/png', bytes: 100 },
+    ...extra,
+  })
+
+  it('opens a pick surface, selects cards and deletes only the picked records', async () => {
+    const { removedMany } = renderPanel({ generations: [generation('aaaa', 'first prompt'), generation('bbbb', 'second prompt')] })
+    await screen.findByText('first prompt')
+
+    // Entering the mode deletes nothing: the trash button now opens a pick surface.
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.select') }))
+    expect(removedMany).toHaveLength(0)
+    expect(screen.getAllByRole('checkbox')).toHaveLength(2)
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /first prompt/ }))
+    expect(screen.getByText(translate('gallery.selected', { count: 1 }))).toBeTruthy()
+
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    try {
+      fireEvent.click(screen.getByRole('button', { name: translate('gallery.removeSelected') }))
+      await waitFor(() => expect(removedMany).toEqual([['aaaa']]))
+    } finally {
+      confirm.mockRestore()
+    }
+    // Only the selected record is gone; the mode closes after a successful delete.
+    expect(await screen.findByText('second prompt')).toBeTruthy()
+    expect(screen.queryByText('first prompt')).toBeNull()
+    expect(screen.queryByRole('button', { name: translate('gallery.removeSelected') })).toBeNull()
+  })
+
+  it('selects every visible record, clears the selection, and leaves the mode with Escape', async () => {
+    renderPanel({ generations: [generation('aaaa', 'first prompt'), generation('bbbb', 'second prompt')] })
+    await screen.findByText('first prompt')
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.select') }))
+
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.selectAll') }))
+    expect(screen.getByText(translate('gallery.selected', { count: 2 }))).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.selectNone') }))
+    expect(screen.getByText(translate('gallery.selectHint'))).toBeTruthy()
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryAllByRole('checkbox')).toHaveLength(0))
+    expect(screen.getByRole('button', { name: translate('gallery.select') })).toBeTruthy()
+  })
+
+  it('selects a whole lineage from its stack card', async () => {
+    // A lineage renders as ONE card (a pile), so its checkbox has to stand for
+    // every version: "the card is what I see". Expanding first picks one version.
+    const root = generation('aaaa', 'the root')
+    const next = generation('bbbb', 'the edit', { derivedFrom: 'aaaa' })
+    const { removedMany } = renderPanel({ generations: [next, root] })
+    await screen.findByText('the edit')
+    expect(screen.queryAllByRole('checkbox')).toHaveLength(0)
+
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.select') }))
+    const box = screen.getByRole('checkbox', { name: /the edit/ })
+    expect(box.getAttribute('aria-label')).toContain(translate('gallery.pickStack', { count: 2 }))
+    fireEvent.click(box)
+    expect(screen.getByText(translate('gallery.selected', { count: 2 }))).toBeTruthy()
+
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    try {
+      fireEvent.click(screen.getByRole('button', { name: translate('gallery.removeSelected') }))
+      await waitFor(() => expect(removedMany).toEqual([['bbbb', 'aaaa']]))
+    } finally {
+      confirm.mockRestore()
+    }
   })
 })
 

@@ -86,7 +86,10 @@ import {
 // status.generatingVideo, status.failed, gallery.title, gallery.count,
 // gallery.empty, gallery.emptyHint, gallery.emptyFiltered,
 // gallery.emptyFilteredHint, gallery.all, gallery.images, gallery.videos,
-// gallery.delete, gallery.clear, gallery.confirmClear, gallery.confirmDelete,
+// gallery.delete, gallery.select, gallery.selectDone, gallery.selectHint,
+// gallery.selected, gallery.selectAll, gallery.selectNone, gallery.removeSelected,
+// gallery.cancelSelect, gallery.confirmRemoveSelected, gallery.pick,
+// gallery.pickStack, gallery.pickStackCount, gallery.confirmDelete,
 // gallery.retry, gallery.download, gallery.open, gallery.viewer, gallery.close,
 // gallery.zoomIn, gallery.zoomOut, gallery.resetZoom, gallery.hint,
 // gallery.hintNav, gallery.prev, gallery.next, gallery.position,
@@ -446,6 +449,13 @@ const IconDownload = (): JSX.Element => (
 const IconClose = (): JSX.Element => (
   <Glyph size={15}>
     <path d="M6 6l12 12M18 6 6 18" />
+  </Glyph>
+)
+
+/** The tick in a selected card's checkbox. */
+const IconCheck = (): JSX.Element => (
+  <Glyph size={13}>
+    <path d="M5 12.5 9.6 17 19 6.8" />
   </Glyph>
 )
 
@@ -1563,6 +1573,12 @@ function VersionStack(props: {
   onEdit: (generation: Generation) => void
   onExpand: (rootId: string, expanded: boolean) => void
   expanded: boolean
+  /** Whether the gallery is in multi-select mode (cards become checkboxes). */
+  selecting: boolean
+  /** The record ids currently selected in multi-select mode. */
+  picked: ReadonlySet<string>
+  /** Toggle each given record id; one card can stand for a whole lineage. */
+  onTogglePick: (ids: readonly string[]) => void
   /** The record a new version is currently being generated FROM, if any. */
   pendingFrom: string | undefined
 }): JSX.Element {
@@ -1643,6 +1659,18 @@ function VersionStack(props: {
 
   // One version is not a pile: it keeps the ordinary card, chrome free.
   if (members.length === 1) {
+    if (props.selecting) {
+      return (
+        <SelectCard
+          t={t}
+          generation={head}
+          count={1}
+          picked={props.picked.has(head.id)}
+          partial={false}
+          onToggle={() => props.onTogglePick([head.id])}
+        />
+      )
+    }
     const job = retryJobOf(head)
     return (
       <GenerationCard
@@ -1667,7 +1695,27 @@ function VersionStack(props: {
    * version. The strip is laid out as a full-width grid row (the gallery is a
    * grid, and a fragment's children are its items), so the versions still read as
    * one group while each keeps its own actions.
+   *
+   * In multi-select mode every version is its own checkbox instead: that is what
+   * makes "expand a pile, then pick one version" reachable.
    */
+  if (expanded && props.selecting) {
+    return (
+      <>
+        {members.map((member) => (
+          <SelectCard
+            key={member.id}
+            t={t}
+            generation={member}
+            count={1}
+            picked={props.picked.has(member.id)}
+            partial={false}
+            onToggle={() => props.onTogglePick([member.id])}
+          />
+        ))}
+      </>
+    )
+  }
   if (expanded) {
     return (
       <>
@@ -1882,6 +1930,22 @@ function VersionStack(props: {
            "the style mentions a url" is not evidence anything was drawn. */
         {...(src === undefined ? {} : { 'data-src': src, style: { backgroundImage: `url("${src}")` } })}
         aria-hidden="true"
+      />
+    )
+  }
+
+  // A pile in pick mode selects its whole lineage; expanding it first is how a
+  // single version becomes pickable on its own.
+  if (props.selecting) {
+    const pickedCount = members.filter((member) => props.picked.has(member.id)).length
+    return (
+      <SelectCard
+        t={t}
+        generation={current}
+        count={members.length}
+        picked={pickedCount === members.length}
+        partial={pickedCount > 0 && pickedCount < members.length}
+        onToggle={() => props.onTogglePick(members.map((member) => member.id))}
       />
     )
   }
@@ -2381,6 +2445,79 @@ function CardBody(props: {
   )
 }
 
+/**
+ * One gallery card in multi-select mode.
+ *
+ * The whole card is a single `role="checkbox"` button on purpose: entering the
+ * mode turns the gallery into a pick surface, so the per-card actions are NOT
+ * rendered underneath it. A transparent overlay would leave "delete" and
+ * "continue editing" reachable by keyboard and one stray click away, which is
+ * exactly how a bulk delete surprises the user.
+ *
+ * A pile (`count > 1`) is one card that selects its WHOLE lineage: the card is
+ * what the user sees, so the checkbox has to mean "this card". Expanding the
+ * chain first is how a single version is picked.
+ */
+function SelectCard(props: {
+  t: Translate
+  generation: Generation
+  /** How many records this one card stands for (a pile is its whole lineage). */
+  count: number
+  picked: boolean
+  /** Some, but not all, of this card's records are selected. */
+  partial: boolean
+  onToggle: () => void
+}): JSX.Element {
+  const { t, generation, count, picked, partial, onToggle } = props
+  const asset = generation.asset
+  const label = count > 1 ? t('gallery.pickStack', { count }) : t('gallery.pick')
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={picked ? true : partial ? 'mixed' : false}
+      aria-label={`${label}：${generation.prompt.slice(0, 80)}`}
+      className={`agnes__card agnes__card--select${picked ? ' agnes__card--picked' : ''}${partial ? ' agnes__card--partial' : ''}`}
+      onClick={onToggle}
+    >
+      <span className="agnes__pickMark" aria-hidden="true">
+        {picked ? <IconCheck /> : partial ? <span className="agnes__pickDash" /> : null}
+      </span>
+      <span className="agnes__thumbFrame">
+        {asset !== undefined && generation.kind === 'image' ? (
+          <img
+            className="agnes__thumb"
+            src={asset.src}
+            alt={generation.prompt.slice(0, 160)}
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+          />
+        ) : asset !== undefined ? (
+          <video className="agnes__thumb agnes__thumb--contain" src={asset.src} muted preload="metadata" />
+        ) : (
+          <span className="agnes__thumbEmpty">
+            <IconAlert />
+          </span>
+        )}
+        {count > 1 ? (
+          <span className="agnes__pickCount">
+            <IconLayers />
+            {count}
+          </span>
+        ) : null}
+      </span>
+      <span className="agnes__cardBody">
+        <span className="agnes__promptText">{generation.prompt}</span>
+        <span className="agnes__facts">
+          <span className="agnes__fact">{generation.model}</span>
+          {count > 1 ? <span className="agnes__fact">{t('gallery.pickStackCount', { count })}</span> : null}
+        </span>
+      </span>
+    </button>
+  )
+}
+
 /** One gallery card: the ordinary, unstacked rendering of a single record. */
 function GenerationCard(props: {
   t: Translate
@@ -2479,6 +2616,18 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
       return next
     })
   }, [])
+  /**
+   * Whether the gallery is in multi-select mode ("select then delete").
+   *
+   * The old global delete was all-or-nothing. This mode makes the same button
+   * open a pick surface instead, so the user deletes exactly the cards they
+   * point at. Selection is a set of record IDs rather than card indices: a
+   * pile stands for several records, and records can be evicted or arrive while
+   * the mode is open.
+   */
+  const [selecting, setSelecting] = useState(false)
+  /** The record ids currently picked, across filter tabs. */
+  const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set<string>())
   /** The finished picture the current edit is based on, when the source has one. */
   const refineSeed =
     refineSource !== null && refineSource.kind === 'image' && refineSource.asset !== undefined ? refineSource : undefined
@@ -2840,16 +2989,6 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
     [api, t],
   )
 
-  const clearAll = useCallback(async () => {
-    if (!confirmInBrowser(t('gallery.confirmClear'))) return
-    try {
-      setState(await api.clear())
-      setRefineSource(null)
-    } catch (cause) {
-      setError({ message: messageFor(t, cause), retryable: false })
-    }
-  }, [api, t])
-
   const imageModels = useMemo(() => modelsFor(catalog, 'image'), [catalog])
   const videoModels = useMemo(() => modelsFor(catalog, 'video'), [catalog])
 
@@ -2910,6 +3049,83 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
   // deepening it is the one thing the panel can guarantee it does not do. Leaving
   // the studio does NOT clear this, because the job is still real.
   const disabled = submitting || running.length > 0
+
+  /**
+   * The picked ids that still exist.
+   *
+   * Resolved against the live list rather than trusted: a record can be evicted
+   * by a new generation while the mode is open, and a count that included it
+   * would promise a deletion the confirmation cannot carry out.
+   */
+  const pickedIds = useMemo(
+    () => generations.filter((generation) => picked.has(generation.id)).map((generation) => generation.id),
+    [generations, picked],
+  )
+  const enterSelection = useCallback(() => {
+    // The viewer would sit above the pick surface, so entering the mode closes
+    // it first: "select then delete" is not something a single open card can
+    // offer, and a modal that hides the thing being picked is a trap.
+    setViewingId(null)
+    setPicked(new Set())
+    setSelecting(true)
+  }, [])
+  const exitSelection = useCallback(() => {
+    setSelecting(false)
+    setPicked(new Set())
+  }, [])
+  /** Toggle every given id together: one card can stand for a whole lineage. */
+  const togglePicked = useCallback((ids: readonly string[]) => {
+    setPicked((current) => {
+      const next = new Set(current)
+      const all = ids.every((id) => next.has(id))
+      for (const id of ids) {
+        if (all) next.delete(id)
+        else next.add(id)
+      }
+      return next
+    })
+  }, [])
+  /** Select every record currently visible under the active filter. */
+  const selectAllVisible = useCallback(() => {
+    setPicked(new Set(filtered.map((generation) => generation.id)))
+  }, [filtered])
+  const selectNone = useCallback(() => setPicked(new Set()), [])
+  /**
+   * Delete the selection in ONE Host call.
+   *
+   * The Host writes the index once for the whole batch, so a mid-way failure
+   * cannot leave the gallery showing half of what the user confirmed.
+   */
+  const removeSelected = useCallback(async () => {
+    const ids = generations.filter((generation) => picked.has(generation.id)).map((generation) => generation.id)
+    if (ids.length === 0) return
+    if (!confirmInBrowser(t('gallery.confirmRemoveSelected', { count: ids.length }))) return
+    try {
+      setState(await api.removeMany(ids))
+      const removed = new Set(ids)
+      setSelecting(false)
+      setPicked(new Set())
+      // A deleted record must not keep seeding the next edit or stay in the
+      // viewer; both hold ids, so the deletion has to reach them explicitly.
+      setRefineSource((current) => (current !== null && removed.has(current.id) ? null : current))
+      setViewingId((current) => (current !== null && removed.has(current) ? null : current))
+    } catch (cause) {
+      setError({ message: messageFor(t, cause), retryable: false })
+    }
+  }, [api, generations, picked, t])
+
+  // Escape leaves the mode. The pick surface changes what a click means, so it
+  // needs the same one-key way out a dialog would have.
+  useEffect(() => {
+    if (!selecting) return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      setSelecting(false)
+      setPicked(new Set())
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [selecting])
 
   /**
    * Retries do not add a card.
@@ -3055,23 +3271,14 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
       ) : null}
 
       <div className={composerCollapsed ? 'agnes__body agnes__body--collapsed' : 'agnes__body'}>
-        <section className={composerCollapsed ? 'agnes__composer agnes__composer--collapsed' : 'agnes__composer'} aria-label={tab === 'image' ? t('tab.image') : t('tab.video')}>
-          {composerCollapsed ? (
-            <div className="agnes__rail">
-              <button
-                type="button"
-                className="agnes__railToggle"
-                aria-expanded={false}
-                aria-label={t('composer.expand')}
-                title={t('composer.expand')}
-                onClick={toggleComposer}
-              >
-                <IconArrowRight />
-              </button>
-              <span className="agnes__railLabel">{t('title')}</span>
-            </div>
-          ) : (
-          <>
+        {/*
+         * Collapsed means GONE, not a 44px rail: a narrow strip with the title
+         * turned sideways read as a broken column, and it stole width from the
+         * gallery for no control. The one way back is the expand button rendered
+         * in the gallery header, which is where the user's attention already is.
+         */}
+        {composerCollapsed ? null : (
+        <section className="agnes__composer" aria-label={tab === 'image' ? t('tab.image') : t('tab.video')}>
           <div className="agnes__composerTop">
           <div className="agnes__tabs" role="tablist" aria-label={t('title')}>
             <button
@@ -3402,12 +3609,25 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
               {tab === 'image' ? t('hint.imageFast') : t('hint.videoSlow')}
             </span>
           </div>
-          </>
-          )}
         </section>
+        )}
 
         <section className="agnes__gallery" aria-label={t('gallery.title')}>
+          <div className="agnes__galleryTop">
           <div className="agnes__galleryHead">
+            {composerCollapsed ? (
+              <button
+                type="button"
+                className="agnes__reopen"
+                aria-expanded={false}
+                aria-label={t('composer.expand')}
+                title={t('composer.expand')}
+                onClick={toggleComposer}
+              >
+                <IconArrowRight />
+                {t('composer.expand')}
+              </button>
+            ) : null}
             <h2 className="agnes__galleryTitle">
               <IconFrame />
               {t('gallery.title')}
@@ -3435,15 +3655,50 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
             {generations.length > 0 ? (
               <button
                 type="button"
-                className="agnes__iconBtn agnes__iconBtn--danger"
-                disabled={disabled}
-                aria-label={t('gallery.clear')}
-                title={t('gallery.clear')}
-                onClick={() => void clearAll()}
+                className={selecting ? 'agnes__iconBtn agnes__iconBtn--on' : 'agnes__iconBtn'}
+                aria-pressed={selecting}
+                aria-label={selecting ? t('gallery.selectDone') : t('gallery.select')}
+                title={selecting ? t('gallery.selectDone') : t('gallery.select')}
+                onClick={selecting ? exitSelection : enterSelection}
               >
-                <IconTrash />
+                {selecting ? <IconClose /> : <IconTrash />}
               </button>
             ) : null}
+          </div>
+
+          {selecting ? (
+            <div className="agnes__selectBar" role="toolbar" aria-label={t('gallery.select')}>
+              <span className={pickedIds.length === 0 ? 'agnes__selectCount agnes__selectCount--empty' : 'agnes__selectCount'} role="status">
+                {pickedIds.length === 0
+                  ? t('gallery.selectHint')
+                  : t('gallery.selected', { count: pickedIds.length })}
+              </span>
+              <span className="agnes__spacer" />
+              <button type="button" className="agnes__filter" onClick={selectAllVisible} disabled={filtered.length === 0}>
+                {t('gallery.selectAll')}
+              </button>
+              <button
+                type="button"
+                className="agnes__filter"
+                onClick={selectNone}
+                disabled={pickedIds.length === 0}
+              >
+                {t('gallery.selectNone')}
+              </button>
+              <button
+                type="button"
+                className="agnes__button agnes__button--danger"
+                disabled={disabled || pickedIds.length === 0}
+                onClick={() => void removeSelected()}
+              >
+                <IconTrash />
+                {t('gallery.removeSelected')}
+              </button>
+              <button type="button" className="agnes__filter" onClick={exitSelection}>
+                {t('gallery.cancelSelect')}
+              </button>
+            </div>
+          ) : null}
           </div>
 
           {state === null ? (
@@ -3482,6 +3737,9 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
                   retryJobs={retryJobs}
                   refiningId={refineSource?.id}
                   disabled={disabled}
+                  selecting={selecting}
+                  picked={picked}
+                  onTogglePick={togglePicked}
                   onDelete={(id) => void deleteOne(id)}
                   onRetry={(generation) => void retryRecord(generation)}
                   onRetryAll={(generation) => void retryRecordAll(generation)}

@@ -52,6 +52,15 @@ export interface StudioStore {
   append(generation: Generation, bytes: Uint8Array, mediaType: string): Promise<Generation>
   /** Remove one generation and its file; returns whether it existed. */
   remove(id: string): Promise<boolean>
+  /**
+   * Remove several generations in one index write.
+   *
+   * The multi-select gallery deletes in bulk, and one write for N ids is the
+   * whole point: calling {@link remove} in a loop rewrites (and re-parses) the
+   * index document once per record, which is both slow and leaves a partial
+   * deletion if one write fails. Returns how many ids actually existed.
+   */
+  removeMany(ids: readonly string[]): Promise<number>
   /** Remove every generation and its files. */
   clear(): Promise<number>
   /** Read the bytes of one stored artifact, or undefined when absent. */
@@ -200,6 +209,29 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
     return undefined
   }
 
+  /**
+   * Remove several records under one write.
+   *
+   * Files are removed after the index is persisted, exactly like the single
+   * removal: a crash in between leaves an orphan artifact, never an index entry
+   * pointing at a file that is gone.
+   */
+  const removeMany = async (ids: readonly string[]): Promise<number> => {
+    const wanted = new Set(ids)
+    if (wanted.size === 0) return 0
+    return serialize(async () => {
+      const current = await readIndex()
+      const removed = current.filter((entry) => wanted.has(entry.id))
+      if (removed.length === 0) return 0
+      const next = current.filter((entry) => !wanted.has(entry.id))
+      await writeIndex(next)
+      indexCache = next
+      for (const entry of removed) fileCache.delete(entry.id)
+      await Promise.all(removed.map((entry) => removeFile(entry.id, entry.asset?.mediaType)))
+      return removed.length
+    })
+  }
+
   return {
     async list() {
       // Copy: the cached array is store state, and a caller sorting it in place
@@ -243,18 +275,10 @@ export async function openStore(dataDir: string, historyLimit: number): Promise<
     },
 
     async remove(id) {
-      return serialize(async () => {
-        const current = await readIndex()
-        const target = current.find((entry) => entry.id === id)
-        if (target === undefined) return false
-        const next = current.filter((entry) => entry.id !== id)
-        await writeIndex(next)
-        indexCache = next
-        fileCache.delete(id)
-        await removeFile(id, target.asset?.mediaType)
-        return true
-      })
+      return (await removeMany([id])) > 0
     },
+
+    removeMany,
 
     async clear() {
       return serialize(async () => {

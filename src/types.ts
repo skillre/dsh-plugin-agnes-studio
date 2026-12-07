@@ -198,6 +198,15 @@ export const MAX_CONFIGURED_MODELS = 50
 /** The largest reference-image count any model may declare. */
 export const MAX_MODEL_IMAGES = 12
 
+/**
+ * Upper bound on one bulk delete.
+ *
+ * Matches the largest `historyLimit` the config accepts (1000), so "select all"
+ * can never exceed the fence: the panel's whole gallery is at most that many
+ * records.
+ */
+export const MAX_DELETE_IDS = 1000
+
 /** De-duplicate a list of strings, dropping blanks and preserving order. */
 function uniqueStrings(values: readonly unknown[] | undefined): string[] {
   if (!Array.isArray(values)) return []
@@ -740,6 +749,14 @@ export type StudioRequest =
   | { readonly action: 'cancel'; readonly id: string }
   | { readonly action: 'optimize'; readonly prompt: string; readonly kind: MediaKind }
   | { readonly action: 'delete'; readonly id: string }
+  /**
+   * Delete several records at once (the gallery's multi-select mode).
+   *
+   * One call instead of N keeps the index write single: a bulk delete that
+   * failed halfway would leave the gallery showing a state the user never
+   * confirmed. Unknown ids are ignored, so a stale selection is harmless.
+   */
+  | { readonly action: 'deleteMany'; readonly ids: readonly string[] }
   | { readonly action: 'clear' }
   /** Read the configurable catalog (used by the Settings section). */
   | { readonly action: 'models' }

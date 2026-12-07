@@ -14,7 +14,7 @@
  * Requires the harness (`ui-check.mjs`) to be running with CDP_PORT set.
  */
 
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { appendFailedGeneration, FIXTURE_ID, seedChain } from './seed-fixture.mjs'
 
@@ -180,7 +180,7 @@ try {
   const entry = await until(
     cdp.evaluate,
     `(() => {
-      const label = 'Agnes 工作室';
+      const label = '多媒体工作室';
       const span = [...document.querySelectorAll('span')].find((node) => node.textContent.trim() === label);
       if (!span) return null;
       const button = span.closest('button') ?? span;
@@ -188,7 +188,7 @@ try {
       if (box.width === 0 || box.height === 0) return null;
       return JSON.stringify({ x: box.x + box.width / 2, y: box.y + box.height / 2, label });
     })()`,
-    'the Agnes Studio sidebar entry',
+    'the Media Studio sidebar entry',
   )
   const box = JSON.parse(entry)
   check('browser-sidebar-entry', box.label)
@@ -364,9 +364,14 @@ try {
   // Narrowing: choose the Flash model and confirm the size list collapses.
   const narrowed = await cdp.evaluate(
     `(() => {
-      const modelSelect = [...document.querySelectorAll('select.agnes__field')].find((s) => [...s.options].some((o) => o.value === 'agnes-video-2.5-flash'));
+      // Model option values are qualified keys (provider/model) since 0.9.0, so
+      // the shipped id is matched as a suffix instead of as the whole value.
+      const modelSelect = [...document.querySelectorAll('select.agnes__field')].find((s) =>
+        [...s.options].some((o) => o.value === 'agnes-video-2.5-flash' || o.value.endsWith('/agnes-video-2.5-flash')));
       if (!modelSelect) return 'no model select';
-      modelSelect.value = 'agnes-video-2.5-flash';
+      const target = [...modelSelect.options].find((o) => o.value === 'agnes-video-2.5-flash' || o.value.endsWith('/agnes-video-2.5-flash'));
+      if (!target) return 'no option';
+      modelSelect.value = target.value;
       modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
       return 'dispatched';
     })()`,
@@ -506,6 +511,58 @@ try {
   // the pane scrolled to wherever the sticky header put it, and a shot of that
   // state would show the same thing as this one but less clearly.
   await cdp.shot('04-gallery-seeded.png')
+
+  // 8a. Collapsing REMOVES the composer column; no rail is left behind.
+  //
+  //     The previous collapsed state was a 44px strip with the title turned
+  //     sideways. On a wide screen it read as a broken column; on a narrow one it
+  //     stole a whole row for one control. The requirement is that the column is
+  //     gone and the only way back is one labelled button in the gallery header.
+  const galleryBefore = await cdp.evaluate(
+    `(() => { const box = document.querySelector('.agnes__gallery').getBoundingClientRect(); return Math.round(box.width) })()`,
+  )
+  await cdp.evaluate(
+    `(() => { const button = [...document.querySelectorAll('button')].find((n) => n.getAttribute('aria-label') === '收起参数栏'); if (!button) return 'no button'; button.click(); return 'clicked' })()`,
+  )
+  const collapsed = await until(
+    cdp.evaluate,
+    `(() => {
+      const reopen = document.querySelector('.agnes__reopen');
+      const gallery = document.querySelector('.agnes__gallery');
+      if (document.querySelector('.agnes__composer') !== null) return null;
+      if (!reopen || !gallery) return null;
+      const reopenBox = reopen.getBoundingClientRect();
+      return JSON.stringify({
+        reopen: reopen.textContent.trim(),
+        rail: document.querySelector('.agnes__rail') !== null,
+        reopenWidth: Math.round(reopenBox.width),
+        reopenTop: Math.round(reopenBox.top),
+        gallery: Math.round(gallery.getBoundingClientRect().width),
+      });
+    })()`,
+    'the collapsed composer to remove the column',
+  )
+  const collapsedState = JSON.parse(collapsed)
+  if (collapsedState.rail) throw new Error('a leftover rail rendered while collapsed')
+  if (collapsedState.reopenWidth < 8) throw new Error('the expand button is not visible')
+  if (!collapsedState.reopen.includes('展开参数栏')) throw new Error(`the reopen control is unlabelled: ${collapsedState.reopen}`)
+  if (collapsedState.gallery <= galleryBefore + 100) {
+    throw new Error(`the gallery did not take the freed width: ${String(galleryBefore)} -> ${String(collapsedState.gallery)}`)
+  }
+  check(
+    'browser-composer-collapse',
+    `composer removed, reopen ${String(collapsedState.reopenWidth)}px, gallery ${String(galleryBefore)}->${String(collapsedState.gallery)}px`,
+  )
+  await cdp.shot('04a-composer-collapsed.png')
+
+  // 8a-bis. And the one button expands it back.
+  await cdp.evaluate(`(() => { document.querySelector('.agnes__reopen').click(); return true })()`)
+  await until(
+    cdp.evaluate,
+    `document.querySelector('.agnes__composer') !== null && document.querySelector('.agnes__rail') === null`,
+    'the composer to come back',
+  )
+  check('browser-composer-expand', 'column restored, no rail')
 
   // 8b. The filter tabs report the real counts and actually filter.
   //
@@ -2062,23 +2119,37 @@ try {
   {
     const state = JSON.parse(await readFile(join(process.cwd(), '.preview-state.json'), 'utf8'))
     const chain = await seedChain(state.dataDir, 6)
-    // The reload drops the panel (the sidebar entry has to be selected again),
-    // and a marker left on `window` is the only reliable way to tell the OLD
-    // document from the new one: the previous one stays queryable for a moment.
-    await cdp.evaluate(`window.__agnesBeforeDeep = true`)
-    await cdp.send('Page.reload')
+    // The Host keeps the generation index in memory, so a fixture written into
+    // `index.json` after boot is invisible until the HOST restarts — a browser
+    // reload re-reads nothing. Ask the harness for a real reboot; the tokenized
+    // URL changes with the new port, so the page is navigated to the new one.
+    const urlPath = join(process.cwd(), '.preview-url.txt')
+    const oldUrl = (await readFile(urlPath, 'utf8')).trim()
+    await writeFile(join(process.cwd(), '.preview-restart'), 'restart\n', 'utf8')
+    let newUrl
+    const restartDeadline = Date.now() + 120_000
+    while (Date.now() < restartDeadline) {
+      const current = await readFile(urlPath, 'utf8').then((value) => value.trim()).catch(() => '')
+      if (current !== '' && current !== oldUrl) {
+        newUrl = current
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+    if (newUrl === undefined) throw new Error('the harness did not reboot the app for the seeded lineage')
+    await cdp.send('Page.navigate', { url: newUrl })
     await until(
       cdp.evaluate,
-      `window.__agnesBeforeDeep === undefined && document.querySelector('#root')?.children.length > 0`,
-      'the app to boot after a reload',
-      45_000,
+      `document.querySelector('#root')?.children.length > 0`,
+      'the app to boot after the harness reboot',
+      60_000,
     )
     await cdp.evaluate(dismissOverlays).catch(() => {})
     await openStudio()
     await until(
       cdp.evaluate,
       `document.querySelectorAll('.agnes__stack').length >= 1 && document.querySelector('.agnes__stackPill') !== null`,
-      'the deep lineage to render after a reload',
+      'the deep lineage to render after a reboot',
       30_000,
     )
     const deep = JSON.parse(
@@ -2180,6 +2251,90 @@ try {
     }
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 4, y: 4, button: 'none', buttons: 0 })
     check('browser-stack-deep-chain', `6 versions, ${String(chain.length)} records, rail unclipped, ${String(seen.size)} swipe stops, height constant`)
+  }
+
+  // 16. Multi-select deletion, end to end.
+  //
+  //     Destructive on purpose, and therefore LAST: every check that needs stored
+  //     records has already run. This is the whole path — pick surface, select all,
+  //     one deleteMany RPC, one index rewrite, artifact removal — against the real
+  //     Host rather than a fake API.
+  {
+    const state = JSON.parse(await readFile(join(process.cwd(), '.preview-state.json'), 'utf8'))
+    const indexPath = join(state.dataDir, 'index.json')
+    const stored = JSON.parse(await readFile(indexPath, 'utf8'))
+    const total = stored.generations.length
+    if (total < 2) throw new Error(`expected several stored records for the bulk-delete check, got ${String(total)}`)
+    await cdp.evaluate(
+      `(() => { const button = [...document.querySelectorAll('.agnes__galleryHead button')].find((n) => n.getAttribute('aria-label') === '选择并删除'); if (!button) return 'no button'; button.click(); return 'clicked' })()`,
+    )
+    const pick = JSON.parse(
+      await until(
+        cdp.evaluate,
+        `(() => {
+          const bar = document.querySelector('.agnes__selectBar');
+          if (!bar) return null;
+          return JSON.stringify({
+            cards: document.querySelectorAll('.agnes__card--select').length,
+            checkboxes: document.querySelectorAll('[role="checkbox"]').length,
+            // The pick surface must REPLACE the card actions: leaving delete and
+            // continue-editing reachable under a bulk-delete mode is a trap.
+            actions: document.querySelectorAll('.agnes__cardActions').length,
+          });
+        })()`,
+        'the multi-select pick surface',
+      ),
+    )
+    if (pick.cards === 0) throw new Error('the pick surface rendered no cards')
+    if (pick.checkboxes !== pick.cards) throw new Error(`${String(pick.cards)} pick cards but ${String(pick.checkboxes)} checkboxes`)
+    if (pick.actions !== 0) throw new Error('per-card actions are still rendered in pick mode')
+    await cdp.shot('15-multiselect-cards.png')
+
+    await cdp.evaluate(
+      `(() => { const button = [...document.querySelectorAll('.agnes__selectBar button')].find((n) => n.textContent.trim() === '全选'); if (!button) return 'no button'; button.click(); return 'clicked' })()`,
+    )
+    const pickedText = await until(
+      cdp.evaluate,
+      `(() => { const el = document.querySelector('.agnes__selectCount'); if (!el) return null; const text = el.textContent.trim(); return text.includes('已选') ? text : null })()`,
+      'the selection count',
+    )
+    const pickedCount = Number((String(pickedText).match(/\d+/) ?? ['0'])[0])
+    // Selecting all records, not all CARDS: lines with several versions have to
+    // contribute every version, which is what the whole-column delete acts on.
+    if (pickedCount !== total) {
+      throw new Error(`select-all picked ${String(pickedCount)} of ${String(total)} stored records`)
+    }
+    await cdp.shot('15-multiselect-all.png')
+
+    // A native confirm would block CDP; the panel asks for confirmation, so the
+    // page-side answer is what a user clicking OK produces.
+    await cdp.evaluate(`window.confirm = () => true`)
+    await cdp.evaluate(
+      `(() => { const button = [...document.querySelectorAll('.agnes__selectBar button')].find((n) => n.textContent.includes('删除选中')); if (!button) return 'no button'; button.click(); return 'clicked' })()`,
+    )
+    await until(
+      cdp.evaluate,
+      `document.querySelector('.agnes__selectBar') === null && document.querySelectorAll('.agnes__card').length === 0`,
+      'the bulk deletion to empty the gallery',
+      30_000,
+    )
+    const emptyText = await cdp.evaluate(`document.querySelector('.agnes__empty')?.textContent.trim() ?? null`)
+    if (emptyText === null) throw new Error('the empty state did not replace the deleted cards')
+    await cdp.shot('16-multiselect-deleted.png')
+    const after = JSON.parse(await readFile(indexPath, 'utf8'))
+    if (after.generations.length !== 0) {
+      throw new Error(`the index still holds ${String(after.generations.length)} record(s) after a bulk delete`)
+    }
+    // Only the DELETED records' files are ours to assert on: `seedChain` replaced
+    // the index wholesale, so artifacts of the records it displaced are orphans
+    // that predate this deletion and say nothing about it.
+    const removedIds = stored.generations.map((generation) => generation.id)
+    const leftovers = (await readdir(join(state.dataDir, 'media')).catch(() => [])).filter((name) =>
+      removedIds.some((id) => name.startsWith(id)))
+    if (leftovers.length !== 0) {
+      throw new Error(`${String(leftovers.length)} artifact file(s) of deleted records survived the bulk delete`)
+    }
+    check('browser-multiselect-delete', `${String(pickedCount)} records in one batch, index and files gone`)
   }
 
   await drainConsole()

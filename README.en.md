@@ -9,11 +9,13 @@ DashScope, OpenAI, Kling) plus legacy tool-name aliases. Two entry points:
 - **Sidebar panel**: click "Media Studio" in the DSH left sidebar. The composer sits on the left
   (prompt, model, resolution, aspect ratio) and the result gallery on the right; each pane scrolls on
   its own, and the generate button is pinned to the foot of the composer so it is always one click
-  away. Small mutually-exclusive sets (resolution, video mode) render as a segmented control; larger
-  sets (aspect ratios, durations) as chips that draw their own proportions. "View full size" on a
-  result — or a click on the thumbnail — opens an in-panel viewer: scroll to zoom, drag to pan,
-  double-click to zoom, Escape or a backdrop click to close, and arrow keys to step through the
-  gallery. The panel never opens a popup or leaves the app.
+  away. The composer can be collapsed: the whole column disappears and the gallery header keeps a
+  single "Expand settings" button — no leftover strip with a sideways title. Small
+  mutually-exclusive sets (resolution, video mode) render as a segmented control; larger sets (aspect
+  ratios, durations) as chips that draw their own proportions. "View full size" on a result — or a
+  click on the thumbnail — opens an in-panel viewer: scroll to zoom, drag to pan, double-click to
+  zoom, Escape or a backdrop click to close, and arrow keys to step through the gallery. The panel
+  never opens a popup or leaves the app.
 - **Session tools**: say "draw a …" or "generate a … video". The model calls `media_image` /
   `media_video`, and an image arrives in the conversation as a real DSH image block. The old
   `media_image` / `media_video` names stay registered as deprecated aliases.
@@ -65,6 +67,12 @@ visible before anything is touched. Four gestures, none of which fights the othe
   the newest version, so a newly generated edit still arrives on the face of the pile.
 - **Expand** — splits the lineage into ordinary cards, each with its own actions; "Collapse" piles them
   again.
+- **Multi-select deletion** — the trash button in the gallery header opens a pick surface: every card
+  becomes a selectable checkbox (a pile counts as one card and selects its whole lineage; expand the
+  pile first to pick a single version). The toolbar above the grid shows how many records are
+  selected, offers select-all / clear-selection, and "Delete selected" removes exactly those records.
+  Escape leaves the mode, and while it is open the cards do not respond to view / download / continue
+  editing, so a bulk delete cannot trigger anything else.
 
 What used to look like a row of unrelated cards now reads as one result that got better.
 
@@ -158,11 +166,12 @@ write into the user's real installation.
 Generations live in `$DSH_HOME/agnes-studio` (normally `~/.dsh/agnes-studio`):
 
 ```sh
-# remove every generation and file (same as the panel's "Clear all")
+# remove every generation and file (same as "Select all → Delete selected" in the panel)
 rm -rf ~/.dsh/agnes-studio
 ```
 
-Deleting one record or clearing all in the panel removes both the index entry and the file on disk.
+Deleting one record, or a multi-selection, in the panel removes both the index entry and the file on
+disk.
 
 ## Uninstall and rollback
 
@@ -246,7 +255,7 @@ the command above if you no longer want the files.
 
 ## Verification
 
-- 329 offline tests (16 files): parameter validation, response parsing, error mapping, storage concurrency and
+- 333 offline tests (16 files): parameter validation, response parsing, error mapping, storage concurrency and
   eviction, route fencing, media-path shape, schema conformance, tool argument mapping, panel rendering
   (including a retry turning its own card into the progress card with no placeholder added; a finished
   image filling the composer and submitting as a symbolic reference; a failed record restored for
@@ -267,7 +276,7 @@ the command above if you no longer want the files.
 - Packed tarball installed into a disposable isolated profile: `--dump-config` composition, bounded
   real startup, authenticated `/api` calls, a real image generation downloaded through the media
   route, records and files surviving a restart, and the file disappearing after deletion.
-- Real headless Chrome driving the DSH Web app — 48 checks (the two retry, three continue-editing and
+- Real headless Chrome driving the DSH Web app — 51 checks (the two retry, three continue-editing and
   twelve version-stack checks need a real API key; without one they are skipped and reported as such): sidebar entry, panel render, the
   two-pane layout (measured: both panes side by side, the composer not spanning the panel), the
   model-derived controls **and their shape** (four resolutions are a segmented control, eight ratios
@@ -277,7 +286,11 @@ the command above if you no longer want the files.
   (spans the viewport, zoom changes the measured layout, closes on Escape and on a backdrop click,
   does not close when the picture is clicked, steps through the gallery with the arrow keys and resets
   the zoom per picture, and returns focus to the control that opened it), the prompt optimizer being
-  in place, no phantom in-flight UI while idle, and a **retry rendering in place** (the failed record's
+  in place, no phantom in-flight UI while idle, **collapsing the composer** (the column disappears,
+  the gallery header keeps one labelled expand button, no rail is left behind, and the gallery really
+  grows from 728px to 1116px), **multi-select deletion** (cards become checkboxes, card actions are no
+  longer clickable, select-all counts records rather than cards, and the commit empties both the index
+  and the matching media files), and a **retry rendering in place** (the failed record's
   own card becomes the progress card, zero placeholder cards, no duplicated background banner, the
   card count unchanged, and the same record settling in its original slot), and **continue editing**
   (the prompt restored, the source thumbnail shown, the card count unchanged, the submit button

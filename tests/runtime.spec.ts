@@ -273,6 +273,24 @@ describe('store', () => {
     expect(await store.list()).toEqual([])
   })
 
+  it('removes several records in one index write', async () => {
+    // The gallery's multi-select deletes a batch; unknown ids are ignored rather
+    // than failing, so a stale selection cannot block the rest of the deletion.
+    const store = await openStore(dataDir, 10)
+    const keep = await store.append(record({ prompt: 'keep' }), PNG, 'image/png')
+    const dropA = await store.append(record({ prompt: 'drop a' }), PNG, 'image/png')
+    const dropB = await store.append(record({ prompt: 'drop b' }), PNG, 'image/png')
+    expect(await store.removeMany([dropA.id, 'not-a-record', dropB.id])).toBe(2)
+    expect((await store.list()).map((entry) => entry.id)).toEqual([keep.id])
+    // Both the index entries and the artifact files are gone.
+    const files = await readdir(join(dataDir, 'media'))
+    expect(files.some((name) => name.startsWith(dropA.id))).toBe(false)
+    expect(files.some((name) => name.startsWith(dropB.id))).toBe(false)
+    expect(await store.readMedia(keep.id)).toBeDefined()
+    // An empty batch is a no-op, not a write.
+    expect(await store.removeMany([])).toBe(0)
+  })
+
   it('keeps every record under concurrent appends', async () => {
     // The index is one document, so read-modify-write must be serialized. A
     // measured run of 20 concurrent appends kept exactly 1 record before this

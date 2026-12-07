@@ -66,6 +66,13 @@ export interface ClientApi {
   optimize(prompt: string, kind: MediaKind): Promise<string>
   /** Delete one generation. */
   remove(id: string, signal?: AbortSignal): Promise<StudioState>
+  /**
+   * Delete several generations in one Host call.
+   *
+   * The multi-select gallery needs one index write for the whole selection;
+   * looping {@link remove} would also refresh the state once per record.
+   */
+  removeMany(ids: readonly string[], signal?: AbortSignal): Promise<StudioState>
   /** Delete every generation. */
   clear(signal?: AbortSignal): Promise<StudioState>
   /** Read the configurable model catalog (the Settings page). */
@@ -163,6 +170,9 @@ export function createApi(connection: ClientConnectionLike, lifetime: AbortSigna
     },
     async remove(id, signal) {
       return normalizeState((await call({ action: 'delete', id }, signal)).state)
+    },
+    async removeMany(ids, signal) {
+      return normalizeState((await call({ action: 'deleteMany', ids }, signal)).state)
     },
     async clear(signal) {
       return normalizeState((await call({ action: 'clear' }, signal)).state)

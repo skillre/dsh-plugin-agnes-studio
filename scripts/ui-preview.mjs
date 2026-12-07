@@ -127,44 +127,77 @@ try {
   const seeded = await seedTwoImageGenerations(dataDir)
   process.stdout.write(`seeded ${seeded.first.id} + ${seeded.second.id} (${String(seeded.first.asset.bytes)} bytes each) into ${dataDir}\n`)
 
-  app = spawn(cli, ['--profile', profile, '--port', '0', '--no-open'], { cwd: work, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const state = {
+    owned,
+    profile,
+    dataDir,
+    // The driver asserts against this exact record, so it must not guess the id.
+    fixtureId: seeded.first.id,
+    secondFixtureId: seeded.second.id,
+    fixtureBytes: seeded.first.asset.bytes,
+  }
+  const stopPath = join(repo, '.preview-stop')
+  const restartPath = join(repo, '.preview-restart')
+  const urlPath = join(repo, '.preview-url.txt')
+  const statePath = join(repo, '.preview-state.json')
+
   let text = ''
-  const append = (data) => { text += data.toString() }
-  app.stdout.on('data', append)
-  app.stderr.on('data', append)
-  const url = await new Promise((res, rej) => {
-    const deadline = setTimeout(() => rej(new Error(`no launch URL: ${strip(text).slice(-3000)}`)), 40000)
-    const inspect = () => {
-      const match = strip(text).match(/http:\/\/(?:127\.0\.0\.1|localhost):\d+\/[^\s"<>]*[?&]token=[^\s"<>]+/)
-      if (match) { clearTimeout(deadline); res(match[0]) }
+  /** Boot the app once and publish the tokenized launch URL for the driver. */
+  const startApp = async () => {
+    text = ''
+    app = spawn(cli, ['--profile', profile, '--port', '0', '--no-open'], { cwd: work, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const append = (data) => { text += data.toString() }
+    app.stdout.on('data', append)
+    app.stderr.on('data', append)
+    const url = await new Promise((res, rej) => {
+      const deadline = setTimeout(() => rej(new Error(`no launch URL: ${strip(text).slice(-3000)}`)), 40000)
+      const inspect = () => {
+        const match = strip(text).match(/http:\/\/(?:127\.0\.0\.1|localhost):\d+\/[^\s"<>]*[?&]token=[^\s"<>]+/)
+        if (match) { clearTimeout(deadline); res(match[0]) }
+      }
+      app.stdout.on('data', inspect)
+      app.stderr.on('data', inspect)
+      app.once('close', (code) => { clearTimeout(deadline); rej(new Error(`app exited ${code}: ${strip(text).slice(-3000)}`)) })
+      inspect()
+    })
+    await writeFile(urlPath, `${url}\n`, 'utf8')
+    await writeFile(
+      statePath,
+      `${JSON.stringify({ ...state, url: url.replace(/token=[^&]+/, 'token=[redacted]') }, null, 2)}\n`,
+      'utf8',
+    )
+    process.stdout.write(`ready: ${profile} (url written)\n`)
+  }
+
+  /**
+   * Stop the app and wait for it to actually go away.
+   *
+   * A restart exists because the Host keeps the generation index in memory: a
+   * fixture written into `index.json` AFTER boot is invisible until the Host
+   * restarts, so the deep-lineage check needs a real reboot rather than a page
+   * reload. The same grace period as {@link shutdown} applies.
+   */
+  const stopApp = async () => {
+    if (!app || app.exitCode !== null) return
+    app.kill('SIGTERM')
+    const closed = new Promise((res) => app.once('close', res))
+    if (!(await Promise.race([closed.then(() => true), delay(5000).then(() => false)]))) {
+      app.kill('SIGKILL')
+      await closed
     }
-    app.stdout.on('data', inspect)
-    app.stderr.on('data', inspect)
-    app.once('close', (code) => { clearTimeout(deadline); rej(new Error(`app exited ${code}: ${strip(text).slice(-3000)}`)) })
-    inspect()
-  })
-  await writeFile(join(repo, '.preview-url.txt'), `${url}\n`, 'utf8')
-  await writeFile(
-    join(repo, '.preview-state.json'),
-    `${JSON.stringify(
-      {
-        owned,
-        profile,
-        url: url.replace(/token=[^&]+/, 'token=[redacted]'),
-        dataDir,
-        // The driver asserts against this exact record, so it must not guess the id.
-        fixtureId: seeded.first.id,
-        secondFixtureId: seeded.second.id,
-        fixtureBytes: seeded.first.asset.bytes,
-      },
-      null,
-      2,
-    )}\n`,
-    'utf8',
-  )
-  process.stdout.write(`ready: ${profile} (url written)\n`)
+  }
+
+  await startApp()
   while (true) {
-    if (await readFile(join(repo, '.preview-stop'), 'utf8').then(() => true, () => false)) break
+    if (await readFile(stopPath, 'utf8').then(() => true, () => false)) break
+    if (await readFile(restartPath, 'utf8').then(() => true, () => false)) {
+      await rm(restartPath, { force: true })
+      process.stdout.write('restart requested: rebooting the app so a freshly seeded index is read\n')
+      await stopApp()
+      await delay(300)
+      await startApp()
+      continue
+    }
     await delay(1000)
   }
 } catch (error) {

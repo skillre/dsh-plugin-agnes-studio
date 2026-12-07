@@ -66,6 +66,7 @@ const children = []
 const statePath = join(repo, '.preview-state.json')
 const urlPath = join(repo, '.preview-url.txt')
 const stopPath = join(repo, '.preview-stop')
+const restartPath = join(repo, '.preview-restart')
 
 /** Resolve the real temp root; `mkdtemp` on a symlinked tmpdir can fail. */
 async function realpathTmp() {
@@ -98,7 +99,7 @@ let browser
 let failure
 
 try {
-  for (const path of [statePath, urlPath, stopPath]) await rm(path, { force: true })
+  for (const path of [statePath, urlPath, stopPath, restartPath]) await rm(path, { force: true })
 
   // 1. Boot the owned profile and wait for the harness to publish its URL.
   harness = launch('node', [join(repo, 'scripts', 'ui-preview.mjs'), tarball], { cwd: repo })
@@ -189,7 +190,7 @@ try {
   } else {
     process.stdout.write('cleanup: owned profile removed=true\n')
   }
-  for (const path of [stopPath, urlPath, statePath]) await rm(path, { force: true })
+  for (const path of [stopPath, urlPath, statePath, restartPath]) await rm(path, { force: true })
   await rm(scratch, { recursive: true, force: true })
   const scratchGone = !existsSync(scratch)
   process.stdout.write(`cleanup: scratch removed=${scratchGone}\n`)

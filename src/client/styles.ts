@@ -195,11 +195,6 @@ export const STUDIO_CSS = `
   .agnes__body { display: flex; flex-direction: column; overflow: visible; }
   .agnes__composer,
   .agnes__gallery { overflow: visible; max-height: none; }
-  /* A vertical rail at the top of a stacked layout would waste the full width;
-     the collapsed state becomes a compact horizontal bar instead. */
-  .agnes__composer--collapsed { flex-direction: row; align-items: center; padding: 6px 10px; }
-  .agnes__rail { flex-direction: row; width: auto; padding-top: 0; }
-  .agnes__railLabel { writing-mode: horizontal-tb; transform: none; }
 }
 
 /* ---------------------------------------------------------------------------
@@ -238,26 +233,33 @@ export const STUDIO_CSS = `
 /* ---------------------------------------------------------------------------
    Collapsible composer
    ---------------------------------------------------------------------------
-   The form column is the primary tool, but on a wide screen the gallery is
-   where the work is looked at. Collapsing keeps a labelled rail instead of
-   removing the column, so re-opening is a visible one-click affordance and the
-   gallery does not reflow into a layout with no visible way back.
+   Collapsing REMOVES the column; the gallery then owns the full width and the
+   one way back is a labelled button in the gallery header. An earlier version
+   kept a 44px rail with the title turned sideways: on a wide screen it read as
+   a broken column, and on a narrow one it wasted a whole row for one control.
    ------------------------------------------------------------------------- */
-.agnes__body--collapsed { grid-template-columns: 44px minmax(0, 1fr); }
-.agnes__composer--collapsed {
-  padding: 6px 5px;
+.agnes__body--collapsed { grid-template-columns: minmax(0, 1fr); }
+.agnes__reopen {
+  appearance: none;
+  display: inline-flex;
   align-items: center;
-  overflow: hidden;
+  gap: 4px;
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--a-border);
+  border-radius: var(--a-radius-sm);
+  background: var(--a-surface-2);
+  color: var(--a-fg-2);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
 }
-.agnes__rail {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  width: 100%;
-  padding-top: 2px;
-}
-.agnes__railToggle,
+.agnes__reopen:hover { color: var(--a-fg); background: color-mix(in srgb, var(--a-fg) 6%, transparent); }
+.agnes__reopen:focus-visible { outline: 2px solid var(--a-accent); outline-offset: 1px; }
 .agnes__composerToggle {
   display: inline-grid;
   place-items: center;
@@ -272,21 +274,8 @@ export const STUDIO_CSS = `
   cursor: pointer;
   transition: color 120ms ease, background 120ms ease;
 }
-.agnes__railToggle:hover,
 .agnes__composerToggle:hover { color: var(--a-fg); background: color-mix(in srgb, var(--a-fg) 6%, transparent); }
-.agnes__railToggle:focus-visible,
 .agnes__composerToggle:focus-visible { outline: 2px solid var(--a-accent); outline-offset: 1px; }
-.agnes__railLabel {
-  writing-mode: vertical-rl;
-  transform: rotate(180deg);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  color: var(--a-fg-3);
-  white-space: nowrap;
-  overflow: hidden;
-  max-height: 100%;
-}
 .agnes__composerTop {
   display: flex;
   align-items: center;
@@ -731,6 +720,13 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   background: color-mix(in srgb, var(--a-danger) 12%, transparent);
   color: var(--a-danger);
 }
+/* A toggle that is currently ON (the gallery's multi-select entry point). */
+.agnes__iconBtn--on,
+.agnes__iconBtn--on:hover:not(:disabled) {
+  border-color: var(--a-accent-line);
+  background: var(--a-accent-soft);
+  color: var(--a-accent);
+}
 
 .agnes__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
 
@@ -854,16 +850,23 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   overscroll-behavior: contain;
 }
 
-.agnes__galleryHead {
+/* The header and the pick bar stick together: a selection toolbar that scrolls
+   away above the cards it acts on would strand the user mid-selection. */
+.agnes__galleryTop {
   position: sticky;
   top: 0;
   z-index: 1;
   display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 2px;
+  background: var(--dsw-alias-bg-base, Canvas);
+}
+.agnes__galleryHead {
+  display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding-bottom: 2px;
-  background: var(--dsw-alias-bg-base, Canvas);
 }
 .agnes__galleryTitle {
   display: inline-flex;
@@ -916,6 +919,33 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.09);
 }
 .agnes__filter:focus-visible { outline: 2px solid var(--a-accent); outline-offset: 1px; }
+
+/* ---------------------------------------------------------------------------
+   Multi-select deletion
+   ---------------------------------------------------------------------------
+   The old global delete was all-or-nothing. The trash button now opens a pick
+   surface instead: this bar explains the mode and is the only place the delete
+   commit lives, so a stray click on a card can select but never destroy.
+   ------------------------------------------------------------------------- */
+.agnes__selectBar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--a-accent-line);
+  border-radius: var(--a-radius);
+  background: var(--a-accent-soft);
+}
+.agnes__selectCount {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--a-fg);
+  font-variant-numeric: tabular-nums;
+}
+.agnes__selectCount--empty { font-weight: 500; color: var(--a-fg-3); }
+.agnes__selectBar .agnes__filter { height: 24px; }
+.agnes__selectBar .agnes__button { height: 26px; padding: 0 10px; font-size: 11.5px; }
 
 .agnes__empty {
   display: flex;
@@ -974,6 +1004,63 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   border-color: color-mix(in srgb, var(--a-accent) 48%, transparent);
   box-shadow: 0 0 0 2px var(--a-accent-soft);
 }
+
+/* One card in pick mode IS the checkbox. Resetting the button chrome is what
+   lets it keep the ordinary card's look while staying one accessible control. */
+.agnes__card--select {
+  appearance: none;
+  position: relative;
+  width: 100%;
+  padding: 0;
+  align-items: stretch;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.agnes__card--select:hover { transform: none; }
+.agnes__card--picked,
+.agnes__card--picked:hover {
+  border-color: var(--a-accent);
+  box-shadow: 0 0 0 2px var(--a-accent-soft);
+}
+.agnes__pickMark {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 21px;
+  height: 21px;
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.34);
+  color: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+.agnes__card--picked .agnes__pickMark {
+  border-color: var(--a-accent);
+  background: var(--a-accent);
+}
+.agnes__pickDash { width: 9px; height: 2px; border-radius: 2px; background: currentColor; }
+.agnes__pickCount {
+  position: absolute;
+  right: 7px;
+  bottom: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.56);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.agnes__card--select:focus-visible { outline: 2px solid var(--a-accent); outline-offset: 2px; }
 
 /* A uniform 4:3 frame with "cover": a ragged grid of natural aspect ratios
    leaves holes under every short card and reads as a layout bug. The crop is a
