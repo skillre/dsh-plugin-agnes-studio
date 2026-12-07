@@ -110,9 +110,16 @@ jobs:
     # unattended; it is kept because npm publication is irreversible.
     environment: npm-publish
     permissions:
+      # The "skip an already published version" step reads package.json, so the
+      # publish job must check the tagged commit out; without contents: read the
+      # default token cannot do that.
+      contents: read
       id-token: write
 
     steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Set up Node.js for npm OIDC
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
