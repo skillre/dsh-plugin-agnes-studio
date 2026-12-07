@@ -1,6 +1,6 @@
 {
   "name": "@skillre/dsh-plugin-agnes-studio",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "多媒体工作室：可配置多家图像/视频供应商（Agnes、火山方舟、阿里百炼、OpenAI、可灵）的 DSH 插件；侧栏调参生成，会话内 media_image / media_video 工具，供应商配置可由 Agent 对话完成",
   "icon": "./icon.svg",
   "type": "module",
