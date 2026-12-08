@@ -12,6 +12,12 @@
  * not evidence — this driver asserts painted content.
  *
  * Requires the harness (`ui-check.mjs`) to be running with CDP_PORT set.
+ *
+ * NOTE (0.10.0): the version-stack section still asserts the pre-0.10 DOM
+ * (`.agnes__stackStrip` / `.agnes__stackPill` / `.agnes__stackBar`). The stack
+ * was rebuilt as a WeChat-style card deck (`.agnes__stackWrap/Edge/Expand/Pager`)
+ * and moved the facts into a details dialog. Update that section before running
+ * this driver end to end; it is intentionally not part of `npm run check`.
  */
 
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises'

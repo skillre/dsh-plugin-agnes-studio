@@ -983,10 +983,14 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
 
 .agnes__grid {
   display: grid;
-  gap: 13px;
+  /* The 18px gap is the card-back budget: three backs step 4px each and stay in
+     the gutter instead of touching the next card. The right/bottom padding
+     keeps the last column/row's backs from widening the scroll area. */
+  gap: 18px;
   grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
   align-items: start;
-  padding-bottom: 6px;
+  padding-right: 20px;
+  padding-bottom: 18px;
 }
 
 .agnes__card {
@@ -1087,6 +1091,11 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
 }
 .agnes__thumbButton { appearance: none; color: inherit; font: inherit; cursor: zoom-in; }
 .agnes__thumbButton:disabled { cursor: default; }
+/* A positioning context for the corner chrome (the expanded card's 收起 pill)
+   that must not be nested inside the picture button. */
+.agnes__thumbWrap { position: relative; display: block; min-width: 0; }
+.agnes__thumbWrap > .agnes__thumbButton,
+.agnes__thumbWrap > .agnes__thumbFrame { width: 100%; }
 .agnes__thumb {
   display: block;
   width: 100%;
@@ -1176,6 +1185,53 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
 }
 
 .agnes__cardBody { display: flex; flex-direction: column; gap: 6px; padding: 9px 10px 10px; }
+/* The prompt + summary is the details trigger. It is a full-bleed button (the
+   negative margin cancels the card body's padding) so the whole text block is
+   one target, while the action row below stays outside it. */
+.agnes__cardBodyBtn {
+  position: relative;
+  display: block;
+  width: calc(100% + 20px);
+  margin: -9px -10px 0;
+  padding: 9px 10px 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.agnes__cardBodyBtn:hover { background: color-mix(in srgb, var(--a-accent) 4%, transparent); }
+.agnes__cardBodyBtn:focus-visible { outline: 2px solid var(--a-accent); outline-offset: -2px; }
+.agnes__meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+  min-width: 0;
+  font-size: 10px;
+  color: var(--a-fg-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.agnes__metaEntry { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.agnes__metaModel { font-weight: 600; color: var(--a-fg-2); overflow: hidden; text-overflow: ellipsis; }
+.agnes__metaDot { width: 2px; height: 2px; border-radius: 50%; background: currentColor; opacity: 0.65; flex: none; }
+.agnes__more {
+  position: absolute;
+  right: 10px;
+  bottom: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--a-accent);
+  opacity: 0;
+  transform: translateX(-2px);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.agnes__cardBodyBtn:hover .agnes__more,
+.agnes__cardBodyBtn:focus-visible .agnes__more { opacity: 1; transform: none; }
 .agnes__promptText {
   margin: 0;
   font-size: 11.5px;
@@ -1448,224 +1504,273 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
 /* ---------------------------------------------------------------------------
    Version stack (the "pile")
    ---------------------------------------------------------------------------
-   One lineage ("继续编辑" runs) is ONE gallery cell, drawn the way a chat app
-   draws several photos sent together: the newest print on top, the next ones
-   fanning out behind it as narrow strips of their OWN pictures, and a horizontal
-   swipe through them.
+   One lineage ("继续编辑" runs) is ONE gallery cell, drawn the way WeChat draws
+   several photos sent together: the newest card on the face, the older ones as
+   blank card backs peeking out to the right and down, and a horizontal draw
+   through them.
 
-   Three things have to be true at once, and the two earlier attempts at this
-   each broke exactly one:
+   Three things have to be true at once:
 
-   1. It must not move while the pointer is on it. Every version's shot and body
-      stay mounted, ALL bodies share one grid cell (so the card is always as tall
-      as its tallest version), the picture is a fixed 4:3 box, and both side
-      gutters are reserved at all times. A flip is an opacity crossfade plus a
-      small paint-only transform during a drag — never a reflow, a resize or a
-      remount, and the card's box is identical before and after.
-   2. It must say "there are more of these" BEFORE the gesture is used, which is
-      what the picture strips do: they are the neighbouring versions' real
-      images, not decoration.
-   3. It must be operable. The numbered rail jumps straight to a version, so
-      every version's own actions stay reachable without expanding.
+   1. The face is exactly the size of a single card. The card backs are siblings
+      of the card, painted behind it, offset into the grid gap. They never take
+      layout space, never cover the picture, and cannot be clicked.
+   2. The card does not move while the pointer is on it. Every version's shot
+      and body stay mounted, ALL bodies share one grid cell, and a draw is an
+      opacity/transform animation — never a reflow, a resize or a remount.
+   3. It must say "there are more of these" BEFORE the gesture is used. The
+      card backs and the pager do that without a numbered rail taking a row.
    ------------------------------------------------------------------------- */
-.agnes__stack {
+.agnes__stackWrap {
   position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  isolation: isolate;
   min-width: 0;
+  /* Three card backs step this far right/down; the grid gap is 18px. */
+  --agnes-deck-step: 4px;
+  --agnes-deck-tilt: 0.5deg;
 }
 
-/* The stage is the swipe surface. It no longer grows the cell: an earlier
-   version borrowed the neighbour-strip gutter from OUTSIDE the grid cell with
-   negative margins, which made every pile wider than its column, put a
-   horizontal scrollbar on the gallery pane, and — because a horizontal
-   two-finger swipe then panned that pane too — dragged the whole screen sideways
-   while the user was only trying to flip a photo. The strips now live inside the
-   card's own picture area, so a pile occupies exactly the width of any other
-   card in the grid. */
-.agnes__stackStage {
-  position: relative;
-  touch-action: pan-y;
-  overflow: hidden;
-  border-radius: var(--a-radius);
-}
-
-/* The deck: the pictures, FULL width so the face of the pile is exactly as wide
-   as any other card's picture. The neighbour strips do not take width from it —
-   they are overlaid on the picture's outer edge (see .agnes__stackStrip), which
-   keeps both the card and its picture at the ordinary size.
-
-   The deck clips its own children: a print dealt in from the side is cut off at
-   the picture edge, exactly like a card being dealt off the table, and nothing in
-   a pile can ever stick out of the card and make the gallery scroll sideways. */
+/* The blank backs of the cards below the face: a paint-only layer behind the
+   card. Absolute positioning is what keeps them out of the grid's sizing and
+   out of its scrollable width (the grid reserves room with its padding). */
 .agnes__stackDeck {
-  position: relative;
-  /* Below the strips (z-index 3): the deck is opaque pictures, the strips are the
-     fan that has to read on top of their outer edge. An explicit z-index here is
-     what makes the two comparable at all — without it the deck's children create
-     their own stacking contexts and the strips lose no matter what they ask for. */
-  z-index: 1;
-  /* The drag offset: one inherited custom property, so following the pointer
-     costs a paint and never a React render. */
-  --agnes-drag: 0px;
-  overflow: hidden;
-  border-radius: calc(var(--a-radius) - 2px);
-  /* The dealing motion. The face, the print being pushed back and the print
-     being dealt in all interpolate between their own stable transforms, which is
-     what produces the card-dealing feel instead of a flat crossfade. */
-  transition: transform 260ms cubic-bezier(0.22, 0.61, 0.36, 1);
-}
-
-/* One strip of the fan: a neighbour's own picture, clipped to the gutter.
-   Inside the card's picture area at a z-index above the deck, because the deck
-   clips its own children and the strips have to live beside them. */
-.agnes__stackStrip {
   position: absolute;
-  z-index: 3;
-  overflow: hidden;
-  border-radius: 3px;
-  border: 1px solid color-mix(in srgb, var(--a-fg) 14%, transparent);
-  /* The colour underneath is what shows for a version with no picture (a failed
-     record in the chain); the strip's own picture paints over it. */
-  background-color: color-mix(in srgb, var(--a-fg) 10%, var(--a-surface));
-  /* The picture fills the strip and is CROPPED, not squeezed: a whole shot scaled
-     into nine pixels averages into a flat smear that reads as a border rather
-     than as a photo. */
-  background-size: cover;
-  background-position: center;
-  background-repeat: no-repeat;
-  /* Decoration only: a strip that took the pointer would dead-zone the swipe and
-     swallow the end of a drag. */
+  inset: 0;
+  z-index: 0;
   pointer-events: none;
-  /* The strips belong to the pile, not to the screen: they are anchored to the
-     card's picture area and are clipped by it. */
-  transition: opacity 180ms ease-out;
 }
-/* The strips sit in the card's own gutter, one per layer, the wider one nearest
-   the picture. Offsets are literal pixels: these are three small constants in one
-   rule group, and a calc() that resolves differently from what the geometry check
-   measures is indistinguishable from a strip that never painted at all. */
-/* The strips overlay the picture's outer edge rather than taking columns from
-   it: the face must stay exactly the width of an ordinary card's picture, so the
-   fan is paid for out of the picture's own margin, not out of the layout.
 
-   They are wide enough (and carry enough of a rim) to read as PRINTS peeking out
-   from behind the face rather than as a border drawn on it: a 4px sliver is
-   indistinguishable from the picture's own edge at normal card sizes. */
-.agnes__stackStrip[data-layer='0'] {
-  top: 10px;
-  bottom: 10px;
-  width: 13px;
-  box-shadow: -1px 0 0 color-mix(in srgb, var(--a-fg) 10%, transparent);
+.agnes__stackEdge {
+  --d: 1;
+  position: absolute;
+  inset: 0;
+  border: 1px solid var(--a-border-strong);
+  border-radius: var(--a-radius);
+  background: color-mix(in srgb, var(--a-fg) 8%, var(--a-surface));
+  box-shadow: 0 2px 6px rgba(15, 17, 21, 0.08);
+  transform:
+    translate(calc(var(--d) * var(--agnes-deck-step)), calc(var(--d) * var(--agnes-deck-step)))
+    rotate(calc(var(--d) * var(--agnes-deck-tilt)));
+  transform-origin: 50% 50%;
+  transition:
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease-out;
 }
-.agnes__stackStrip[data-side='left'][data-layer='0'] { left: 2px; }
-.agnes__stackStrip[data-side='right'][data-layer='0'] { right: 2px; }
-.agnes__stackStrip[data-layer='1'] {
-  top: 18px;
-  bottom: 18px;
-  width: 8px;
-  opacity: 0.92;
-}
-.agnes__stackStrip[data-side='left'][data-layer='1'] { left: 0; }
-.agnes__stackStrip[data-side='right'][data-layer='1'] { right: 0; }
+.agnes__stackEdge[data-depth='2'] { --d: 2; }
+.agnes__stackEdge[data-depth='3'] { --d: 3; }
 
-/* The front print. It is the only element that carries the card surface, so the
-   slivers beside it stay a suggestion rather than a second visible box. */
-.agnes__card--stacked {
+/* The card sits above its own backs. */
+.agnes__stackWrap > .agnes__card {
   position: relative;
-  /* Below the strips (z-index 3) and above the stage background: the strips live
-     in the gutter outside this card's border box, so they never cover it. */
-  z-index: 2;
-  background: var(--a-surface);
-  box-shadow: var(--a-shadow-lift);
+  z-index: 1;
 }
-/* The generic card lift is deliberately cancelled here: a card that rises 1px
-   under a pointer that is flipping it is the exact "it wobbles" complaint. The
-   border highlight below is a paint-only cue, so it costs no layout. */
-.agnes__card--stacked:hover {
-  transform: none;
-  border-color: var(--a-border-strong);
-  box-shadow: var(--a-shadow-lift);
+/* While a card is being drawn the whole face lifts a hair and throws a deeper
+   shadow: the motion says "this card is being handled", not just "its picture
+   changed". Transform only, so the grid does not reflow. */
+.agnes__stackWrap[data-switching='true'] > .agnes__card--stack {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px -12px rgba(15, 17, 21, 0.28), var(--a-shadow-lift);
 }
 
-/* The picture area. Fixed 4:3 via the frame inside every shot, so the pile's
-   height is a constant of the layout rather than a function of which version is
-   showing. The badge and the hint sit above every shot and never fade. */
+/* The face's picture area: exactly a single card's 4:3 frame. */
 .agnes__stackMedia {
   position: relative;
-  cursor: grab;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  background: var(--a-surface-2);
   touch-action: pan-y;
-  /* Its own stacking context, so the strips (children of this box, siblings of the
-     deck) can paint ABOVE the deck's pictures with a plain z-index. Without this
-     the deck and the strips are in different contexts and the numbers do not
-     compare — the strips end up painted under an opaque picture, i.e. present in
-     the DOM and invisible on screen. */
+  cursor: grab;
   isolation: isolate;
-  /* No clipping here: the strips are siblings of the deck and must be able to
-     paint over the picture's outer edge. The deck clips ITS OWN children, which
-     is what keeps a dealt print from sticking out of the card. */
-  padding: 0;
 }
 .agnes__stackMedia:active { cursor: grabbing; }
+.agnes__stackMedia:focus-visible { outline: 2px solid var(--a-accent); outline-offset: -2px; }
 
-/* One print in the deck.
-   The FACE (offset 0) is opaque and in front; the neighbours are dimmed, slightly
-   tilted and scaled down behind it, and everything further out fades away. The
-   only property that changes on a flip is the transform (written inline per offset)
-   plus opacity/visibility, so the deck deals without ever reflowing: the card and
-   the picture area keep their exact boxes. */
+.agnes__stackShots {
+  position: absolute;
+  inset: 0;
+}
+
+/* One picture in the stack. Only the face is visible at rest; during a draw the
+   leaving and arriving shots are visible and animated. */
 .agnes__stackShot {
   position: absolute;
   inset: 0;
   opacity: 0;
   visibility: hidden;
-  transform-origin: 50% 60%;
-  /* A print being pushed behind the face dims as it goes, which is the depth cue
-     that makes the dealing read. */
-  transition:
-    transform 260ms cubic-bezier(0.22, 0.61, 0.36, 1),
-    opacity 200ms ease-out,
-    visibility 0s linear 260ms;
   will-change: transform, opacity;
-  backface-visibility: hidden;
+  transition:
+    opacity 180ms ease-out,
+    visibility 0s linear 180ms;
 }
-.agnes__stackShot:first-child {
-  /* The first shot defines the area's height; the rest are absolutely stacked
-     over it. Without a static one the container would collapse to 0. */
-  position: relative;
-}
-.agnes__stackShot--on {
+.agnes__stackShot.is-on {
   opacity: 1;
   visibility: visible;
-  /* No delay on the way in: the deal starts on the same frame as the flip. */
   transition:
-    transform 260ms cubic-bezier(0.22, 0.61, 0.36, 1),
-    opacity 200ms ease-out,
+    opacity 180ms ease-out,
     visibility 0s;
-  /* The visible shot is the only one in the hit-test path, so the picture's own
-     打开大图 button belongs to the version the user is looking at. Hidden shots
-     stay in the DOM (that is what keeps their decode alive) but are unreachable
-     by pointer, by tab and by screen reader. */
   z-index: 2;
 }
-/* The immediate neighbours are visible as slightly receded prints behind the
-   face; everything deeper is parked and hidden. */
-.agnes__stackShot[data-offset='1'],
-.agnes__stackShot[data-offset='-1'] {
-  opacity: 1;
+.agnes__stackShot.is-out-left,
+.agnes__stackShot.is-out-right,
+.agnes__stackShot.is-in-deck,
+.agnes__stackShot.is-in-left {
   visibility: visible;
-  z-index: 1;
+  pointer-events: none;
 }
-/* While the pointer is dragging, the deck follows it. This is a transform on the
-   deck itself, so it composes with every print's own offset instead of fighting
-   it: the whole hand of cards moves, exactly like sliding a print off a pile. */
-.agnes__stackDeck[style*='--agnes-drag'] {
+.agnes__stackShot.is-out-left {
+  z-index: 3;
+  animation: agnes-draw-out-left 220ms cubic-bezier(0.42, 0, 0.58, 1) forwards;
+}
+.agnes__stackShot.is-out-right {
+  z-index: 3;
+  animation: agnes-draw-out-right 220ms cubic-bezier(0.42, 0, 0.58, 1) forwards;
+}
+.agnes__stackShot.is-in-deck {
+  z-index: 4;
+  animation: agnes-draw-in-deck 330ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.agnes__stackShot.is-in-left {
+  z-index: 4;
+  animation: agnes-draw-in-left 330ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* The draw. The old picture leaves toward the upper left; the new one rises
+   from the first card-back position (4px right/down, half a degree tilted) and
+   squares itself up. Only transform/opacity, so the frame never reflows. */
+@keyframes agnes-draw-out-left {
+  from { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); opacity: 1; }
+  to { transform: translate3d(-12%, -9%, 0) rotate(-3.4deg) scale(0.955); opacity: 0; }
+}
+@keyframes agnes-draw-in-deck {
+  from { transform: translate3d(4px, 4px, 0) rotate(0.5deg); opacity: 0.35; }
+  55% { opacity: 1; }
+  to { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); opacity: 1; }
+}
+@keyframes agnes-draw-out-right {
+  from { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); opacity: 1; }
+  to { transform: translate3d(12%, -9%, 0) rotate(3.4deg) scale(0.955); opacity: 0; }
+}
+@keyframes agnes-draw-in-left {
+  from { transform: translate3d(-12%, -9%, 0) rotate(-3.4deg) scale(0.955); opacity: 0.35; }
+  55% { opacity: 1; }
+  to { transform: translate3d(0, 0, 0) rotate(0deg) scale(1); opacity: 1; }
+}
+
+/* While the pointer drags, the whole hand follows it. One inherited custom
+   property, so following the pointer costs a paint and never a React render. */
+.agnes__stackMedia[style*='--agnes-drag'] .agnes__stackShots {
   transform: translate3d(var(--agnes-drag), 0, 0);
 }
 
+/* Chrome: the expand/collapse pill, the pager and the pending status. The layer
+   ignores the pointer; its children take it back, so a click on the picture
+   still opens the viewer while the controls stay reachable. */
+.agnes__stackChrome {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+.agnes__stackChrome > * { pointer-events: auto; }
+
+.agnes__stackExpand {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px 0 7px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(10, 12, 18, 0.5);
+  color: #fff;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+  opacity: 0.86;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+.agnes__stackExpand:hover { opacity: 1; background: rgba(10, 12, 18, 0.7); }
+.agnes__stackExpand:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+.agnes__stackExpand svg { width: 12px; height: 12px; }
+
+.agnes__stackPager {
+  position: absolute;
+  left: 50%;
+  bottom: 8px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  height: 24px;
+  padding: 0 2px;
+  border-radius: 999px;
+  background: rgba(10, 12, 18, 0.56);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.13);
+  backdrop-filter: blur(10px);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.agnes__stackArrow {
+  appearance: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  cursor: pointer;
+  transition: background 110ms ease, color 110ms ease;
+}
+.agnes__stackArrow svg { width: 13px; height: 13px; }
+.agnes__stackArrow:hover:not(:disabled) { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.agnes__stackArrow:disabled { opacity: 0.28; cursor: default; }
+.agnes__stackArrow:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+.agnes__stackCounter { min-width: 36px; text-align: center; letter-spacing: 0.01em; }
+
+.agnes__stackPending {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: rgba(10, 12, 18, 0.56);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  backdrop-filter: blur(10px);
+}
+.agnes__stackPending .agnes__spinner { width: 11px; height: 11px; border-width: 1.5px; }
+
+/* Inside a stack the picture is a draw surface first and a button second. The
+   generic card's thumbnail affordances fight both: the 2.5% zoom is a transform
+   under a pointer that is trying to drag, and the "查看大图" veil covers the
+   corner the pager occupies. The action row still offers 查看大图. */
+.agnes__stackMedia .agnes__thumbButton:hover .agnes__thumb { transform: none; }
+.agnes__stackMedia .agnes__thumbVeil { display: none; }
+.agnes__stackMedia .agnes__thumb { -webkit-user-drag: none; user-select: none; }
+.agnes__stackMedia .agnes__thumbWrap,
+.agnes__stackMedia .agnes__thumbButton,
+.agnes__stackMedia .agnes__thumbFrame { height: 100%; }
+
 /* Every body shares ONE grid cell. The tallest version therefore sets the card's
-   height, and flipping between versions shifts nothing. */
+   height, and drawing a card shifts nothing. */
 .agnes__stackBodies {
   position: relative;
   display: grid;
@@ -1678,163 +1783,21 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
 .agnes__stackBody--off {
   /* visibility rather than display:none or content-visibility:hidden on
      purpose: those two remove the box, which would collapse the shared grid
-     cell and make the card shrink and grow as the version changes — the exact
-     jump this design removes. visibility:hidden keeps the geometry while still
-     taking the content out of the hit test, the tab order and the accessibility
-     tree. */
+     cell and make the card shrink and grow as the version changes. */
   visibility: hidden;
   pointer-events: none;
 }
 
-/* The version badge: which version is on the face of the pile right now. */
-.agnes__stackBadge {
-  position: absolute;
-  z-index: 4;
-  top: 7px;
-  left: 7px;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 7px;
-  border-radius: 999px;
-  background: rgba(12, 14, 20, 0.62);
-  backdrop-filter: blur(6px);
-  color: #fff;
-  font-size: 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  pointer-events: none;
-}
-
-/* The gesture affordance: shown while the pointer is over the picture, and
-   retired as soon as the user has actually flipped one, because at that point
-   the badge is already explaining what happened. */
-.agnes__stackHint {
-  position: absolute;
-  z-index: 4;
-  /* Bottom-centre, and INSIDE the face: the left and right edges belong to the
-     fan of prints, and a pill parked on either of them hides exactly what it is
-     advertising. The gradient keeps it legible over a bright photograph — a flat
-     62%-black pill disappeared over the light half of a picture. */
-  left: 50%;
-  bottom: 8px;
-  transform: translateX(-50%);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
-  border-radius: 999px;
-  background: rgba(8, 10, 16, 0.78);
-  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(255, 255, 255, 0.16);
-  backdrop-filter: blur(8px);
-  color: #fff;
-  font-size: 10.5px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-  white-space: nowrap;
-  opacity: 0;
-  transition: opacity 130ms ease-out;
-  pointer-events: none;
-}
-.agnes__stackStage:hover .agnes__stackHint { opacity: 1; }
-/* Once the pointer has committed to a flip, the label has done its job. */
-.agnes__stack[data-flipping='true'] .agnes__stackHint { opacity: 0; transition: opacity 90ms ease-out; }
-@media (hover: none) {
-  /* Touch has no hover; the swipe itself plus the rail carry the interaction. */
-  .agnes__stackHint { display: none; }
-}
-
-/* Inside a pile the picture is a swipe surface first and a button second. The
-   generic card's thumbnail affordances fight both: the 2.5% zoom is a transform
-   under a pointer that is trying to drag, and the "查看大图" veil covers the very
-   corner the hint occupies. The action row still offers 查看大图, so nothing
-   becomes unreachable — and the picture keeps its click, because clicking it
-   still opens the viewer. */
-.agnes__stackMedia .agnes__thumbButton:hover .agnes__thumb { transform: none; }
-.agnes__stackMedia .agnes__thumbVeil { display: none; }
-/* The picture is a drag surface here. A native image drag would take over the
-   gesture and cancel it, and a text selection left behind by a drag looks like
-   a rendering bug, so both are turned off inside the pile. */
-.agnes__stackMedia .agnes__thumb { -webkit-user-drag: none; user-select: none; }
-
-/* The bar under the card: the version rail on the left, expanding on the right.
-   A fixed min-height keeps the gallery rhythm when the pending strip appears. */
-.agnes__stackBar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 24px;
-  padding: 0 1px;
-}
-.agnes__stackBar .agnes__open { flex: none; padding: 0 6px; font-size: 10.5px; white-space: nowrap; }
-
-/* The version rail. Clicking a pill COMMITS to that version, which is the
-   precise counterpart to the swipe: a 190px pile with eight versions is fine for
-   browsing and useless for "show me version 3". */
-.agnes__stackPills {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px;
-  min-width: 0;
-  /* The rail is the PRECISE control, so it may never clip a version away: a long
-     chain wraps onto a second row of numbers instead of hiding the tail. Its bar
-     grows with it; the card itself does not move, because the bar lives outside
-     the card in the cell's own column. */
-}
-.agnes__stackPill {
-  appearance: none;
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 4px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--a-fg-3);
-  font: inherit;
-  font-size: 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
-}
-.agnes__stackPill:hover { background: color-mix(in srgb, var(--a-fg) 8%, transparent); color: var(--a-fg); }
-.agnes__stackPill--on {
-  /* Colour only — no border, no size change: the rail must not reflow when the
-     active version changes, or the pills would slide out from the pointer. */
-  background: var(--a-accent-soft);
-  color: var(--a-accent);
-}
-.agnes__stackPill:focus-visible { outline: 2px solid var(--a-accent); outline-offset: 1px; }
-
-/* The "a new version is being generated" strip, inline with the rail so it does
-   not add a row that would make the card jump when it appears. */
-.agnes__stackPending {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-size: 10.5px;
-  font-weight: 550;
-  color: var(--a-accent);
-}
-
-/* The expanded header spans the whole grid row, so it reads as the group's
-   title rather than as a card of its own. */
+/* The expanded group's header spans the whole grid row. The collapse pill is
+   NOT here: it lives in the first card's top-right corner, exactly where the
+   pile's expand pill was, so the control never moves. */
 .agnes__stackExpandedBar {
   grid-column: 1 / -1;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 2px 0;
-  border-top: 1px dashed var(--a-border);
-  padding-top: 8px;
+  padding: 0 2px 6px;
+  border-bottom: 1px solid var(--a-border);
 }
 .agnes__stackExpandedLabel {
   display: inline-flex;
@@ -1845,10 +1808,6 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   color: var(--a-fg-2);
 }
 
-/* Between attempts of a continuous retry nothing is being generated: the
-   shimmer is dimmed to a static tint so the card does not look busy while it
-   waits out a full queue. */
-.agnes__pendingShine--waiting { animation: none; opacity: 0.5; }
 .agnes__attempts {
   display: inline-flex;
   align-items: center;
@@ -1857,6 +1816,215 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   color: var(--a-accent);
   font-variant-numeric: tabular-nums;
 }
+
+/* ---------------------------------------------------------------------------
+   Details dialog
+   ---------------------------------------------------------------------------
+   The card stays scannable; everything that was printed on it lives here. The
+   picture keeps its own viewer: the thumbnail opens the lightbox above this
+   dialog rather than replacing it.
+   ------------------------------------------------------------------------- */
+.agnes__detailsBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147482000;
+  display: grid;
+  place-items: center;
+  background: rgba(12, 14, 20, 0.34);
+  backdrop-filter: blur(2px);
+  animation: agnes-details-fade 130ms ease-out both;
+}
+@keyframes agnes-details-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.agnes__detailsDialog {
+  width: 560px;
+  max-width: calc(100vw - 40px);
+  max-height: min(720px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--a-border);
+  border-radius: 16px;
+  background: var(--a-surface);
+  box-shadow: 0 18px 50px -12px rgba(15, 17, 21, 0.35), 0 2px 8px rgba(15, 17, 21, 0.08);
+  animation: agnes-details-rise 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@keyframes agnes-details-rise {
+  from { transform: translateY(8px) scale(0.985); opacity: 0; }
+  to { transform: none; opacity: 1; }
+}
+.agnes__detailsHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--a-border);
+}
+.agnes__detailsTitle { font-size: 12.5px; font-weight: 650; color: var(--a-fg); }
+.agnes__detailsClose {
+  margin-left: auto;
+  appearance: none;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--a-fg-3);
+  cursor: pointer;
+}
+.agnes__detailsClose:hover { background: var(--a-surface-2); color: var(--a-fg); }
+.agnes__detailsClose:focus-visible { outline: 2px solid var(--a-accent); outline-offset: -2px; }
+.agnes__detailsBody {
+  padding: 14px;
+  overflow: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.agnes__detailsPreviewRow { display: flex; gap: 12px; min-width: 0; }
+.agnes__detailsThumbBtn {
+  appearance: none;
+  flex: none;
+  width: 118px;
+  height: 88px;
+  padding: 0;
+  border: 1px solid var(--a-border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--a-surface-2);
+  cursor: zoom-in;
+}
+.agnes__detailsThumbBtn:focus-visible { outline: 2px solid var(--a-accent); outline-offset: 2px; }
+.agnes__detailsThumb { display: block; width: 118px; height: 88px; object-fit: cover; }
+.agnes__detailsThumb--empty {
+  display: grid;
+  place-items: center;
+  width: 118px;
+  height: 88px;
+  border: 1px solid var(--a-border);
+  border-radius: 10px;
+  background: var(--a-surface-2);
+  color: color-mix(in srgb, var(--a-danger) 60%, transparent);
+}
+.agnes__detailsPromptWrap { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.agnes__detailsPrompt {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--a-fg);
+  word-break: break-word;
+}
+.agnes__detailsSub { font-size: 10.5px; color: var(--a-fg-3); font-variant-numeric: tabular-nums; }
+.agnes__detailsCopy {
+  appearance: none;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--a-accent);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.agnes__detailsCopy:hover { text-decoration: underline; }
+.agnes__detailsSection {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--a-fg-3);
+  letter-spacing: 0.02em;
+  margin: 2px 0 -4px;
+}
+.agnes__detailsGrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 18px;
+  margin: 0;
+}
+.agnes__detailRow {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px dashed var(--a-border);
+  min-width: 0;
+}
+.agnes__detailRow dt { flex: none; width: 58px; margin: 0; font-size: 10.5px; color: var(--a-fg-3); }
+.agnes__detailRow dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--a-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.agnes__detailsError {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--a-danger);
+  word-break: break-word;
+}
+.agnes__detailsExpand {
+  appearance: none;
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--a-border-strong);
+  border-radius: 8px;
+  background: var(--a-surface);
+  color: var(--a-fg-2);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.agnes__detailsExpand:hover { color: var(--a-fg); background: var(--a-surface-2); }
+.agnes__detailsFoot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  flex: none;
+  padding: 9px 12px;
+  border-top: 1px solid var(--a-border);
+  background: var(--a-surface-2);
+}
+.agnes__detailsFoot .agnes__open { height: 27px; padding: 0 8px; font-size: 10.5px; white-space: nowrap; }
+.agnes__detailsDone {
+  appearance: none;
+  height: 27px;
+  padding: 0 10px;
+  border: 1px solid var(--a-border-strong);
+  border-radius: 7px;
+  background: var(--a-surface);
+  color: var(--a-fg-2);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.agnes__detailsDone:hover { color: var(--a-fg); background: var(--a-surface-2); }
+.agnes__detailsDone:focus-visible,
+.agnes__detailsExpand:focus-visible { outline: 2px solid var(--a-accent); outline-offset: 1px; }
+
+/* Between attempts of a continuous retry nothing is being generated: the
+   shimmer is dimmed to a static tint so the card does not look busy while it
+   waits out a full queue. */
+.agnes__pendingShine--waiting { animation: none; opacity: 0.5; }
+
 
 
 /* ---------------------------------------------------------------------------
@@ -2149,14 +2317,42 @@ textarea.agnes__field { height: auto; min-height: 72px; padding: 8px 10px; resiz
   .agnes__busyBar { animation-duration: 3.2s; }
   .agnes__spinner { animation-duration: 2.4s; }
   .agnes__status--loading .agnes__statusDot { animation: none; opacity: 0.6; }
+  /* A draw becomes an instant swap: the card backs still update, but no
+     transform runs between the two faces. */
+  .agnes__stackShot,
+  .agnes__stackShot.is-on,
+  .agnes__stackEdge { transition: none; }
+  .agnes__stackShot.is-out-left,
+  .agnes__stackShot.is-out-right,
+  .agnes__stackShot.is-in-deck,
+  .agnes__stackShot.is-in-left { animation: none; }
+  .agnes__detailsBackdrop,
+  .agnes__detailsDialog { animation: none; }
 }
 
 @media (max-width: 620px) {
   .agnes { padding: 14px 13px 18px; }
   .agnes__row { grid-template-columns: 1fr; }
-  .agnes__grid { grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; }
+  .agnes__grid {
+    grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+    gap: 12px;
+    padding-right: 14px;
+    padding-bottom: 14px;
+  }
+  /* At 12px the three backs need a shorter step and tilt to stay in the gutter. */
+  .agnes__stackWrap { --agnes-deck-step: 2.5px; --agnes-deck-tilt: 0.4deg; }
   .agnes__lightboxTitle { max-width: 24ch; }
   .agnes__lightboxNav { width: 34px; height: 46px; }
+  /* The details dialog becomes a bottom sheet: a 560px card would not fit, and
+     a centred modal on a phone hides the gallery it belongs to. */
+  .agnes__detailsBackdrop { align-items: end; }
+  .agnes__detailsDialog {
+    width: 100%;
+    max-width: 100%;
+    max-height: 82vh;
+    border-radius: 16px 16px 0 0;
+  }
+  .agnes__detailsGrid { grid-template-columns: 1fr; }
 }
 `
 

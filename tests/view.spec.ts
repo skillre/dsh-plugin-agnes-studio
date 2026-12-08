@@ -423,7 +423,9 @@ describe('studio panel', () => {
     renderPanel({ generations: [generation] })
     expect(await screen.findByText('a red apple on a white table')).toBeTruthy()
     expect(screen.getByText('agnes-image-2.5-flash')).toBeTruthy()
-    expect(screen.getByText(translate('gallery.took', { seconds: '21.0' }))).toBeTruthy()
+    // Timing and the rest of the facts moved into the details dialog; the card
+    // itself only keeps the model and the pixel size.
+    expect(screen.queryByText(translate('gallery.took', { seconds: '21.0' }))).toBeNull()
     const image = document.querySelector('img.agnes__thumb')
     expect(image?.getAttribute('src')).toBe('/api/agnes-studio/media/abc')
   })
@@ -769,9 +771,18 @@ describe('version stack', () => {
       status: 'succeeded',
       model: 'agnes-image-2.5-flash',
       prompt,
+      provider: 'agnes',
+      providerLabel: 'Agnes AI',
       params: { size: '1K', ratio: '1:1' },
       createdAt: '2026-11-11T00:00:00.000Z',
-      asset: { src: `/api/agnes-studio/media?id=${id}`, mediaType: 'image/png', bytes: 900 },
+      durationMs: 12_000,
+      asset: {
+        src: `/api/agnes-studio/media?id=${id}`,
+        mediaType: 'image/png',
+        bytes: 900,
+        width: 1024,
+        height: 1024,
+      },
       ...(from === undefined ? {} : { derivedFrom: from }),
       ...(from === undefined
         ? {}
@@ -788,373 +799,348 @@ describe('version stack', () => {
     }
   }
 
-  /**
-   * The thumbnails actually on the face of the pile.
-   *
-   * Every version's shot stays mounted so the crossfade is instant, so "which
-   * version is showing" is an opacity/visibility question, not a presence one:
-   * reading the DOM for an image would always return all of them.
-   */
-  function frontSources(): string[] {
-    const stack = document.querySelector('.agnes__stack')
-    if (stack === null) return []
-    return [...stack.querySelectorAll('.agnes__stackShot--on img.agnes__thumb')].map(
-      (img) => img.getAttribute('src') ?? '',
-    )
+  /** The grid item that owns the face, its card backs and its pager. */
+  const stackWrap = (): HTMLElement => document.querySelector('.agnes__stackWrap') as HTMLElement
+  /** The swipe surface: the face's 4:3 media box. */
+  const stackMedia = (): HTMLElement => document.querySelector('.agnes__stackMedia') as HTMLElement
+
+  /** The src of the picture currently on the face. */
+  function faceSource(): string {
+    return document.querySelector('.agnes__stackShot.is-on img.agnes__thumb')?.getAttribute('src') ?? ''
   }
 
-  /** The version numbers the rail marks as current. */
-  function activePills(): string[] {
-    return [...document.querySelectorAll('.agnes__stackPill--on')].map((node) => node.textContent?.trim() ?? '')
+  /** The "1 / 3" pager readout. */
+  function counter(): string {
+    return document.querySelector('.agnes__stackCounter')?.textContent?.trim() ?? ''
+  }
+
+  /** The card backs' opacities, farthest first. */
+  function backOpacities(): string[] {
+    return [...document.querySelectorAll('.agnes__stackEdge')].map((node) => (node as HTMLElement).style.opacity)
   }
 
   /**
-   * The pictures the pile fans out behind the front print, per side.
+   * Draw the stack the way a trackpad does: a horizontal wheel delta.
    *
-   * The fan is the stage's own background layers rather than child elements: the
-   * card paints a box shadow across the gutter, so a sibling strip would be
-   * covered by it. Each layer is `<url> <side> <edge>px top <inset>px / <size>`.
-   */
-  /**
-   * The strips of the fan, with the pictures they paint.
-   *
-   * These are real elements in the gutter beside the front print, above the card
-   * so its box shadow cannot paint them out. Each one carries the neighbour's own
-   * picture.
-   */
-  function fanLayers(): { src: string; painted: string; side: string; layer: number }[] {
-    return [...document.querySelectorAll('.agnes__stackStrip')].map((node) => ({
-      // The picture is a background; `data-src` mirrors it so the assertion reads
-      // the same value the stylesheet paints, and the style is checked too.
-      src: node.getAttribute('data-src') ?? '',
-      painted: (node as HTMLElement).style.backgroundImage,
-      side: node.getAttribute('data-side') ?? '',
-      layer: Number(node.getAttribute('data-layer') ?? '0'),
-    }))
-  }
-
-  /** The pictures fanned out on one side of the face of the pile, innermost first. */
-  function fanSources(side: 'left' | 'right'): string[] {
-    return fanLayers()
-      .filter((entry) => entry.side === side)
-      .map((entry) => entry.src)
-  }
-
-  const stackElement = (): HTMLElement => document.querySelector('.agnes__stack') as HTMLElement
-
-  /**
-   * Flip the pile the way a trackpad does: a run of horizontal wheel deltas.
-   *
-   * This is the gesture itself, not a stand-in for it — the component reads
-   * `deltaX` off the same event this dispatches, so a regression in the
-   * accumulation or the direction shows up here. `next` is a two-finger swipe to
-   * the left, which pulls the next print (the older version, fanned out on the
-   * right) into view; `prev` is the same swipe the other way.
+   * `next` is a two-finger swipe to the left, which draws the older version
+   * forward; `prev` is the same gesture the other way.
    */
   function swipe(direction: 'next' | 'prev', times = 1): void {
-    const stage = document.querySelector('.agnes__stackStage') as HTMLElement
-    const delta = direction === 'next' ? 40 : -40
     for (let index = 0; index < times; index += 1) {
-      fireEvent.wheel(stage, { deltaX: delta, deltaY: 0 })
+      fireEvent.wheel(stackMedia(), { deltaX: direction === 'next' ? 40 : -40, deltaY: 0 })
     }
   }
 
-  it('renders a chain of continuations as ONE card, newest on top', async () => {
+  it('renders a chain as ONE card, newest on top, with three card backs', async () => {
     // The complaint this fixes: a chain of edits looked like three unrelated
-    // results, so the user could not tell which one was the latest or that they
-    // belonged together. The gallery lists newest first, so v3 is index 0.
+    // results. It is one card; the older versions are blank card backs behind
+    // the face, not picture strips on top of it.
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'a red apple')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'a redder apple', v1.id)
     const v3 = version('v3000000-0000-4000-8000-000000000003', 'a scarlet apple', v2.id)
-    renderPanel({ generations: [v3, v2, v1] })
+    const v4 = version('v4000000-0000-4000-8000-000000000004', 'the reddest apple', v3.id)
+    renderPanel({ generations: [v4, v3, v2, v1] })
 
-    await screen.findByText('a scarlet apple')
-    expect(document.querySelectorAll('.agnes__card')).toHaveLength(1)
-    expect(document.querySelector('.agnes__stack')).not.toBeNull()
-    // Newest version is the visible face of the stack.
-    expect(frontSources()).toEqual([v3.asset?.src])
-    // The badge tells the user there is more than one version, and which one they
-    // are looking at.
-    expect(screen.getByText(translate('stack.badge', { index: 1, total: 3 }))).toBeTruthy()
+    await screen.findByText('the reddest apple')
+    expect(document.querySelectorAll('.agnes__card--stack')).toHaveLength(1)
+    expect(faceSource()).toBe(v4.asset?.src)
+    expect(counter()).toBe(translate('gallery.position', { index: 1, total: 4 }))
+
+    // Three blank backs, one per older version, all visible at the newest face.
+    const backs = [...document.querySelectorAll('.agnes__stackEdge')]
+    expect(backs).toHaveLength(3)
+    expect(backs.map((node) => node.getAttribute('data-depth'))).toEqual(['3', '2', '1'])
+    expect(backOpacities()).toEqual(['1', '1', '1'])
+
+    // The backs live outside the card, behind it, and never enter the hit test.
+    const card = document.querySelector('.agnes__card--stack') as HTMLElement
+    const deck = document.querySelector('.agnes__stackDeck') as HTMLElement
+    expect(stackWrap().contains(deck)).toBe(true)
+    expect(card.contains(deck)).toBe(false)
+    expect(deck.getAttribute('aria-hidden')).toBe('true')
+
+    // The old chrome is gone: no picture strips, no rail row outside the card.
+    expect(document.querySelector('.agnes__stackStrip')).toBeNull()
+    expect(document.querySelector('.agnes__stackBar')).toBeNull()
+    expect(document.querySelector('.agnes__stackPill')).toBeNull()
   })
 
-  it('fans the neighbouring versions out as strips of their own pictures', async () => {
-    // This is the WeChat "merged photos" cue: the pile announces that there are
-    // more prints underneath BEFORE the gesture is used. Two per side, each
-    // painting its own record's picture — not a decorative grey bar, and not the
-    // picture already on the face.
+  it('drops one card back per older version and none at the oldest', async () => {
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
     const v3 = version('v3000000-0000-4000-8000-000000000003', 'v3 prompt', v2.id)
     renderPanel({ generations: [v3, v2, v1] })
     await screen.findByText('v3 prompt')
 
-    // Newest on the face: everything older fans out to the right, and there is
-    // nothing newer to fan out to the left.
-    expect(fanSources('right')).toEqual([v2.asset?.src, v1.asset?.src])
-    expect(fanSources('left')).toEqual([])
-    // The strips never repeat the version already on the face of the pile.
-    expect(fanSources('right')).not.toContain(frontSources()[0])
-    // Each strip has to carry a real picture, and the stylesheet has to be
-    // painting it: a strip with a src but no background renders as a colour bar.
-    for (const strip of fanLayers()) {
-      expect(strip.src).toContain('/api/agnes-studio/media')
-      expect(strip.painted).toContain('url(')
-    }
+    // Three versions leave two backs behind the newest face.
+    expect(backOpacities()).toEqual(['0', '1', '1'])
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.next') }))
+    await waitFor(() => expect(faceSource()).toBe(v2.asset?.src))
+    expect(backOpacities()).toEqual(['0', '0', '1'])
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.next') }))
+    await waitFor(() => expect(faceSource()).toBe(v1.asset?.src))
+    // At the oldest version there is nothing behind it: the stack visibly ends.
+    expect(backOpacities()).toEqual(['0', '0', '0'])
+    expect((screen.getByRole('button', { name: translate('gallery.next') }) as HTMLButtonElement).disabled).toBe(true)
   })
 
   it('leaves a single record exactly as it was', async () => {
-    // Stack chrome on an ordinary result would be dead weight: one version can
-    // never be flipped or expanded.
     const only = version('v1000000-0000-4000-8000-000000000001', 'a lonely apple')
     renderPanel({ generations: [only] })
     await screen.findByText('a lonely apple')
-    expect(document.querySelector('.agnes__stack')).toBeNull()
-    expect(fanSources('left')).toEqual([])
-    expect(fanSources('right')).toEqual([])
+    expect(document.querySelector('.agnes__stackWrap')).toBeNull()
     expect(screen.queryByRole('button', { name: translate('stack.expand') })).toBeNull()
     // Its ordinary actions are untouched.
     expect(screen.getByRole('button', { name: translate('gallery.continueEditing') })).toBeTruthy()
   })
 
-  it('flips one version per horizontal swipe and back again', async () => {
-    // The gesture itself: a trackpad swipe through the pile. A run of small
-    // deltas is ONE flip (they accumulate into one commit), and the direction
-    // matches content movement, like scrolling a horizontal strip of prints.
+  it('draws one version per horizontal swipe and back again', async () => {
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
     const v3 = version('v3000000-0000-4000-8000-000000000003', 'v3 prompt', v2.id)
     renderPanel({ generations: [v3, v2, v1] })
     await screen.findByText('v3 prompt')
-    expect(frontSources()).toEqual([v3.asset?.src])
-
-    // A two-finger swipe to the left pulls the next print into view, which is
-    // the older version fanned out on the right.
-    swipe('next')
-    await waitFor(() => expect(frontSources()).toEqual([v2.asset?.src]))
-    expect(screen.getByText(translate('stack.badge', { index: 2, total: 3 }))).toBeTruthy()
-    expect(activePills()).toEqual(['2'])
+    expect(faceSource()).toBe(v3.asset?.src)
 
     swipe('next')
-    await waitFor(() => expect(frontSources()).toEqual([v1.asset?.src]))
-    expect(activePills()).toEqual(['3'])
+    await waitFor(() => expect(faceSource()).toBe(v2.asset?.src))
+    expect(counter()).toBe(translate('gallery.position', { index: 2, total: 3 }))
 
-    // At the end of the pile the swipe is clamped, never wrapped: silently
+    swipe('next')
+    await waitFor(() => expect(faceSource()).toBe(v1.asset?.src))
+    expect(counter()).toBe(translate('gallery.position', { index: 3, total: 3 }))
+
+    // At the end of the stack the swipe is clamped, never wrapped: silently
     // jumping back to the newest version would read as an ignored input.
     swipe('next', 3)
-    expect(frontSources()).toEqual([v1.asset?.src])
+    expect(faceSource()).toBe(v1.asset?.src)
 
-    // And back the other way, one version at a time.
     swipe('prev')
-    await waitFor(() => expect(frontSources()).toEqual([v2.asset?.src]))
-    expect(activePills()).toEqual(['2'])
+    await waitFor(() => expect(faceSource()).toBe(v2.asset?.src))
+    expect(counter()).toBe(translate('gallery.position', { index: 2, total: 3 }))
   })
 
   it('does not swallow a vertical wheel, which belongs to the gallery scroll', async () => {
-    // The panel's gallery column scrolls. A pile that ate every wheel event
-    // would strand a user whose pointer happens to rest on a picture — so only a
-    // horizontal intent (deltaX, or shift+wheel) flips.
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
     renderPanel({ generations: [v2, v1] })
     await screen.findByText('v2 prompt')
 
-    const stage = document.querySelector('.agnes__stackStage') as HTMLElement
-    fireEvent.wheel(stage, { deltaX: 0, deltaY: 180 })
-    fireEvent.wheel(stage, { deltaX: 0, deltaY: 180 })
-    expect(frontSources()).toEqual([v2.asset?.src])
-    expect(activePills()).toEqual(['1'])
+    fireEvent.wheel(stackMedia(), { deltaX: 0, deltaY: 180 })
+    fireEvent.wheel(stackMedia(), { deltaX: 0, deltaY: 180 })
+    expect(faceSource()).toBe(v2.asset?.src)
+    expect(counter()).toBe(translate('gallery.position', { index: 1, total: 2 }))
   })
 
-  it('flips with the arrow keys and with a horizontal drag', async () => {
-    // Trackpad, touch and keyboard have to agree: the same one-version step is
-    // reachable without a trackpad, which matters in the Desktop Client where
-    // the panel is often driven by mouse and keyboard alone.
+  it('draws with the arrow keys and with a horizontal drag', async () => {
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
     renderPanel({ generations: [v2, v1] })
     await screen.findByText('v2 prompt')
 
-    // ArrowRight advances to the print fanned out on the right (the older
-    // version); ArrowLeft comes back.
-    fireEvent.keyDown(stackElement(), { key: 'ArrowRight' })
-    await waitFor(() => expect(frontSources()).toEqual([v1.asset?.src]))
-    fireEvent.keyDown(stackElement(), { key: 'ArrowLeft' })
-    await waitFor(() => expect(frontSources()).toEqual([v2.asset?.src]))
+    fireEvent.keyDown(stackMedia(), { key: 'ArrowRight' })
+    await waitFor(() => expect(faceSource()).toBe(v1.asset?.src))
+    fireEvent.keyDown(stackMedia(), { key: 'ArrowLeft' })
+    await waitFor(() => expect(faceSource()).toBe(v2.asset?.src))
 
-    // A leftward drag pulls the next print in, exactly like the swipe.
-    const media = document.querySelector('.agnes__stackMedia') as HTMLElement
+    // A leftward drag draws the next card forward, exactly like the swipe.
+    const media = stackMedia()
     fireEvent.pointerDown(media, { clientX: 200, clientY: 100, pointerId: 1, button: 0 })
     fireEvent.pointerMove(media, { clientX: 120, clientY: 104, pointerId: 1 })
     fireEvent.pointerUp(media, { clientX: 120, clientY: 104, pointerId: 1 })
-    await waitFor(() => expect(frontSources()).toEqual([v1.asset?.src]))
+    await waitFor(() => expect(faceSource()).toBe(v1.asset?.src))
   })
 
-  it('never animates or reflows the card when the version changes', async () => {
-    // The complaint this design fixes: changing versions used to flash and shift
-    // the card, because every version was a remount and each layout variant had
-    // a different height. The structural guarantee is that ALL versions are
-    // already mounted, one body grid cell sets the height, and only
-    // opacity/visibility change.
-    const v1 = version('v1000000-0000-4000-8000-000000000001', 'a short one')
-    const v2 = version('v2000000-0000-4000-8000-000000000002', 'a much, much longer prompt that wraps over several lines', v1.id)
-    renderPanel({ generations: [v2, v1] })
-    await screen.findByText(/a much, much longer/)
+  it('animates the draw and commits only after it lands', async () => {
+    // The interaction complaint: switching was a flat crossfade. The old picture
+    // is now drawn off to the upper left while the new one rises from the first
+    // card-back position; the caption/pager commit when it lands.
+    const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
+    const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
+    const v3 = version('v3000000-0000-4000-8000-000000000003', 'v3 prompt', v2.id)
+    renderPanel({ generations: [v3, v2, v1] })
+    await screen.findByText('v3 prompt')
 
-    const stack = stackElement()
-    // Both shots are mounted at all times: nothing is created or destroyed when
-    // the visible version changes, so no image is ever re-decoded mid-gesture.
-    expect(stack.querySelectorAll('.agnes__stackShot')).toHaveLength(2)
-    // Both bodies are mounted and share one grid cell, so the cell is as tall as
-    // the tallest version no matter which one is visible.
-    expect(stack.querySelectorAll('.agnes__stackBodies > .agnes__stackBody')).toHaveLength(2)
-    expect(document.querySelectorAll('.agnes__stackBodies')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.next') }))
+    // The leaving and arriving shots are both present, with the draw classes,
+    // before the state commits.
+    expect(document.querySelector('.agnes__stackShot.is-out-left')).not.toBeNull()
+    expect(document.querySelector('.agnes__stackShot.is-in-deck')).not.toBeNull()
+    expect(counter()).toBe(translate('gallery.position', { index: 1, total: 3 }))
 
-    const before = stack.innerHTML
-    swipe('next')
-    await waitFor(() => expect(frontSources()).toEqual([v1.asset?.src]))
-    // The only markup difference is the state attributes (the class lists, the
-    // aria-hidden that hides the other shots and bodies, and the sliver
-    // backgrounds): no node is added, removed or reordered, which is what rules
-    // out a remount.
-    const shape = (html: string): string =>
-      html
-        .replace(/>[^<]*</g, '><')
-        .replace(/class="[^"]*"/g, 'class=""')
-        .replace(/ aria-hidden="[^"]*"/g, '')
-        .replace(/ aria-current="[^"]*"/g, '')
-        // The fan of neighbouring prints is a background layer of the stage, so
-        // it changes with the visible version by design (an older version on the
-        // face means the newer ones appear to its left). It is paint only: it
-        // adds no node, takes no layout space, and cannot be clipped.
-        .replace(/ style="[^"]*"/g, '')
-        .replace(/ data-(flipping|fan|side|layer|src|offset)="[^"]*"/g, '')
-        // The deal transform is written inline per print and is exactly what is
-        // expected to change when the deck is dealt; the NODE COUNT is asserted
-        // separately below, which is what rules out a remount.
-        // The strips point at whichever neighbours are behind the face of the
-        // pile, so their picture follows the visible version by design. The FRONT
-        // print's image is asserted above by `frontSources`, so a remount there
-        // would still fail this test.
-    expect(shape(stack.innerHTML)).toBe(shape(before))
+    await waitFor(() => expect(faceSource()).toBe(v2.asset?.src))
+    expect(document.querySelector('.agnes__stackShot.is-out-left')).toBeNull()
+    expect(document.querySelector('.agnes__stackShot.is-in-deck')).toBeNull()
+    expect(counter()).toBe(translate('gallery.position', { index: 2, total: 3 }))
   })
 
-  it('keeps the whole pile inside its own cell, with no horizontal overflow', async () => {
+  it('keeps the whole stack in its own cell without the old gutter tricks', async () => {
     // The defect this fixes: the pile used to borrow its neighbour-strip gutter
-    // from OUTSIDE the grid cell with negative margins. Every pile was then wider
-    // than its column, the gallery pane grew a horizontal scrollbar, and — since
-    // a two-finger horizontal swipe panned that pane too — flipping a photo
-    // dragged the entire screen sideways.
-    //
-    // The structural guarantee is that NOTHING in a pile is positioned outside
-    // the card: the strips and the deck live inside the picture area, and the
-    // stage has no negative margin or padding of its own.
+    // from OUTSIDE the cell with negative margins, widening the column and the
+    // gallery's scroll width. The backs are absolutely positioned inside the
+    // grid item now; the item itself stays the size of one card.
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
     const v3 = version('v3000000-0000-4000-8000-000000000003', 'v3 prompt', v2.id)
     renderPanel({ generations: [v3, v2, v1] })
     await screen.findByText('v3 prompt')
 
-    const stack = stackElement()
-    const stage = stack.querySelector('.agnes__stackStage') as HTMLElement
-    const card = stack.querySelector('.agnes__card--stacked') as HTMLElement
-    const deck = stack.querySelector('.agnes__stackDeck') as HTMLElement
-    expect(stage).toBeTruthy()
+    const wrap = stackWrap()
+    const card = wrap.querySelector('.agnes__card--stack') as HTMLElement
+    const deck = wrap.querySelector('.agnes__stackDeck') as HTMLElement
+    const media = wrap.querySelector('.agnes__stackMedia') as HTMLElement
+    // The wrapper is the grid item; the card and the deck are its children.
+    expect(wrap.classList.contains('agnes__stackWrap')).toBe(true)
+    expect(card).toBeTruthy()
     expect(deck).toBeTruthy()
-
-    // The stage is exactly the card: no margin, no padding, no width of its own.
-    expect(stage.style.margin).toBe('')
-    expect(stage.style.padding).toBe('')
-    expect(stage.style.width).toBe('')
-
-    // The strips are children of the CARD (inside its picture area), not of the
-    // grid cell, and there are two (the neighbours on either side of version 3).
-    for (const strip of [...stack.querySelectorAll('.agnes__stackStrip')]) {
-      expect(card.contains(strip)).toBe(true)
-      expect(stage.contains(strip.parentElement as Node)).toBe(true)
+    expect(media).toBeTruthy()
+    // The backs are a sibling layer, not children of the card: the card's
+    // overflow cannot clip them and they cannot take the card's width.
+    expect(card.contains(deck)).toBe(false)
+    expect(wrap.contains(deck)).toBe(true)
+    // Nothing in the pile carries the old negative-margin gutter.
+    for (const node of [wrap, card, media, deck]) {
+      expect(node.style.margin).toBe('')
+      expect(node.style.width).toBe('')
     }
-    // The deck is inset inside the picture area, so its pictures are narrower than
-    // the picture box: that inset IS the gutter the strips show through.
-    expect(deck.style.margin).toBe('')
-    expect(within(deck).queryByRole('img')).toBeTruthy()
+    // The face's picture is the ordinary picture button, same as a single card.
+    expect(media.querySelector('button.agnes__thumbButton img.agnes__thumb')).not.toBeNull()
   })
 
-  it('deals the faces with a real transform transition instead of a flat fade', async () => {
-    // The interaction complaint this fixes: switching versions was an opacity
-    // crossfade, which reads as a photograph blinking rather than as a card being
-    // dealt. Every print now carries its deck position as an inline transform and
-    // CSS interpolates between those stable endpoints.
+  it('expands every version into its own card and collapses from the same pill', async () => {
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
     const v3 = version('v3000000-0000-4000-8000-000000000003', 'v3 prompt', v2.id)
     renderPanel({ generations: [v3, v2, v1] })
     await screen.findByText('v3 prompt')
+    expect(document.querySelectorAll('.agnes__card')).toHaveLength(1)
 
-    /** The prints in deck order, with the offset and transform currently applied. */
-    const shots = (): { offset: string; transform: string; on: boolean }[] =>
-      [...document.querySelectorAll('.agnes__stackShot')].map((node) => ({
-        offset: node.getAttribute('data-offset') ?? '',
-        transform: (node as HTMLElement).style.transform,
-        on: node.classList.contains('agnes__stackShot--on'),
-      }))
+    // The expand pill sits in the media's top-right chrome.
+    const expand = screen.getByRole('button', { name: translate('stack.expand') })
+    expect(expand.className).toContain('agnes__stackExpand')
+    expect(expand.closest('.agnes__stackChrome')).not.toBeNull()
+    fireEvent.click(expand)
 
-    // Newest on the face: offset 0, identity transform, nothing else in front.
-    const atNewest = shots()
-    expect(atNewest.filter((shot) => shot.on)).toHaveLength(1)
-    expect(atNewest[0]?.offset).toBe('0')
-    expect(atNewest[0]?.transform).toContain('translate3d(0, 0, 0)')
-    // The older versions fan out to the right: positive offsets, shifted and
-    // tilted, so the deck has depth instead of three coincident pictures.
-    expect(atNewest[1]?.offset).toBe('1')
-    expect(atNewest[1]?.transform).toContain('translate3d')
-    expect(atNewest[1]?.transform).toContain('rotate(')
-    expect(atNewest[1]?.transform).toContain('scale(')
-    // A fan that never leaves the centre would look like a single print.
-    const shifted = /translate3d\((-?[0-9.]+)%/.exec(atNewest[1]?.transform ?? '')
-    expect(Number(shifted?.[1] ?? '0')).toBeGreaterThan(0)
+    await waitFor(() => expect(document.querySelectorAll('.agnes__card')).toHaveLength(3))
+    expect(screen.getByText(translate('stack.versions', { count: 3 }))).toBeTruthy()
+    // Every version is a full card with its own actions.
+    expect(screen.getAllByRole('button', { name: translate('gallery.continueEditing') })).toHaveLength(3)
+    // The collapse pill is the same class, in the first card's media corner.
+    const collapse = screen.getByRole('button', { name: translate('stack.collapse') })
+    expect(collapse.className).toContain('agnes__stackExpand')
+    expect(collapse.closest('.agnes__thumbWrap')).not.toBeNull()
 
-    // Flipping one version to the right moves the FACES, not the nodes: the same
-    // three elements keep their transforms for the two new neighbours.
-    swipe('next')
-    await waitFor(() => expect(frontSources()).toEqual([v2.asset?.src]))
-    const atMiddle = shots()
-    expect(atMiddle).toHaveLength(3)
-    expect(atMiddle.filter((shot) => shot.on)).toHaveLength(1)
-    // v3 is now behind the face on the LEFT (negative offset), v1 on the right.
-    expect(atMiddle[0]?.offset).toBe('-1')
-    expect(atMiddle[0]?.transform).toContain('rotate(-')
-    expect(atMiddle[1]?.offset).toBe('0')
-    expect(atMiddle[2]?.offset).toBe('1')
+    fireEvent.click(collapse)
+    await waitFor(() => expect(document.querySelectorAll('.agnes__card')).toHaveLength(1))
+    expect(stackWrap()).toBeTruthy()
+    expect(screen.getByRole('button', { name: translate('stack.expand') })).toBeTruthy()
   })
 
-  it('commits to a version from the rail, and keeps it after the pointer leaves', async () => {
-    // The swipe browses; the rail is the precise control. Without a jump an
-    // older version's own actions (打开大图 / 下载 / 继续编辑 / 删除) would be
-    // unreachable without expanding the pile first.
-    const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
-    const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
-    const v3 = version('v3000000-0000-4000-8000-000000000003', 'v3 prompt', v2.id)
-    renderPanel({ generations: [v3, v2, v1] })
-    await screen.findByText('v3 prompt')
-    expect(frontSources()).toEqual([v3.asset?.src])
+  it('opens details from the body, never from the picture or the action row', async () => {
+    const generation = version('v1000000-0000-4000-8000-000000000001', 'a detailed apple')
+    renderPanel({ generations: [generation] })
+    await screen.findByText('a detailed apple')
 
-    fireEvent.click(screen.getByRole('button', { name: translate('stack.version', { index: 2 }) }))
-    await waitFor(() => expect(frontSources()).toEqual([v2.asset?.src]))
-    // The committed version survives the pointer leaving: that is what "commit"
-    // means, and it is what makes its action row usable.
-    fireEvent.mouseLeave(stackElement())
-    expect(frontSources()).toEqual([v2.asset?.src])
+    // The picture keeps the lightbox.
+    fireEvent.click(document.querySelector('.agnes__card img.agnes__thumb') as HTMLElement)
+    await waitFor(() => expect(document.querySelector('.agnes__lightbox')).not.toBeNull())
+    expect(document.querySelector('.agnes__detailsDialog')).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(document.querySelector('.agnes__lightbox')).toBeNull())
 
-    // Jumping back to the newest version resumes following new versions instead
-    // of pinning the newest, so a freshly generated edit still lands on the face.
-    fireEvent.click(screen.getByRole('button', { name: translate('stack.version', { index: 1 }) }))
-    await waitFor(() => expect(frontSources()).toEqual([v3.asset?.src]))
+    // An action button also does not open the details dialog.
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.open') }))
+    await waitFor(() => expect(document.querySelector('.agnes__lightbox')).not.toBeNull())
+    expect(document.querySelector('.agnes__detailsDialog')).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(document.querySelector('.agnes__lightbox')).toBeNull())
+
+    // The prompt/summary block does.
+    fireEvent.click(screen.getByText('a detailed apple'))
+    const dialog = await waitFor(() => {
+      const found = document.querySelector('.agnes__detailsDialog')
+      expect(found).not.toBeNull()
+      return found as HTMLElement
+    })
+    expect(within(dialog).getByText(translate('detail.title'))).toBeTruthy()
+    expect(within(dialog).getByText('a detailed apple')).toBeTruthy()
   })
 
-  it('always lands inside the pile, whatever the step', () => {
-    // The one piece of arithmetic a gesture depends on. A step must never invent
-    // an index, never leave the pile, and never wrap — every version stays
-    // reachable from the rail instead.
+  it('closes the viewer and the details dialog one Escape at a time', async () => {
+    const generation = version('v1000000-0000-4000-8000-000000000001', 'a layered apple')
+    renderPanel({ generations: [generation] })
+    await screen.findByText('a layered apple')
+    fireEvent.click(screen.getByText('a layered apple'))
+    await waitFor(() => expect(document.querySelector('.agnes__detailsDialog')).not.toBeNull())
+
+    // The thumbnail opens the image viewer ABOVE the dialog. Escape belongs to
+    // the viewer first; it must not also close the dialog behind it.
+    fireEvent.click(document.querySelector('.agnes__detailsThumbBtn') as HTMLElement)
+    await waitFor(() => expect(document.querySelector('.agnes__lightbox')).not.toBeNull())
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(document.querySelector('.agnes__lightbox')).toBeNull())
+    expect(document.querySelector('.agnes__detailsDialog')).not.toBeNull()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(document.querySelector('.agnes__detailsDialog')).toBeNull())
+  })
+
+  it('shows every field in the details dialog and returns focus on Escape', async () => {
+    const v1 = version('v1000000-0000-4000-8000-000000000001', 'the older prompt')
+    const v2 = { ...version('v2000000-0000-4000-8000-000000000002', 'the newer prompt', v1.id), attempts: 3 }
+    renderPanel({ generations: [v2, v1] })
+    await screen.findByText('the newer prompt')
+
+    const opener = screen.getByText('the newer prompt').closest('button') as HTMLButtonElement
+    fireEvent.click(screen.getByText('the newer prompt'))
+    const dialog = await waitFor(() => {
+      const found = document.querySelector('.agnes__detailsDialog')
+      expect(found).not.toBeNull()
+      return found as HTMLElement
+    })
+
+    expect(within(dialog).getByText(translate('detail.version', { index: 1, total: 2 }))).toBeTruthy()
+    expect(within(dialog).getByText('agnes-image-2.5-flash')).toBeTruthy()
+    expect(within(dialog).getByText('Agnes AI')).toBeTruthy()
+    expect(within(dialog).getByText('1024×1024')).toBeTruthy()
+    expect(within(dialog).getByText(translate('detail.seconds', { seconds: '12.0' }))).toBeTruthy()
+    expect(within(dialog).getByText(v2.id)).toBeTruthy()
+    expect(within(dialog).getByText('3')).toBeTruthy()
+    expect(within(dialog).getByText(v1.id.slice(0, 8))).toBeTruthy()
+
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(document.querySelector('.agnes__detailsDialog')).toBeNull())
+    // Focus goes back to the card's body button, not to the top of the page.
+    expect(document.activeElement).toBe(opener)
+  })
+
+  it('acts on the version the user is looking at, not on the head', async () => {
+    const v1 = version('v1000000-0000-4000-8000-000000000001', 'the older prompt')
+    const v2 = version('v2000000-0000-4000-8000-000000000002', 'the newer prompt', v1.id)
+    renderPanel({ generations: [v2, v1] })
+    await screen.findByText('the newer prompt')
+
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.next') }))
+    await waitFor(() => expect(faceSource()).toBe(v1.asset?.src))
+
+    // Exactly one body is visible and it belongs to the older version; the other
+    // body stays mounted (so the card cannot jump) but is hidden from the
+    // accessibility tree and the role queries.
+    const visible = [...document.querySelectorAll('.agnes__stackBody')].filter(
+      (node) => !node.classList.contains('agnes__stackBody--off'),
+    )
+    expect(visible).toHaveLength(1)
+    expect(visible[0]?.textContent).toContain('the older prompt')
+    expect(document.querySelectorAll('.agnes__stackBody')).toHaveLength(2)
+    expect(screen.getAllByRole('button', { name: translate('gallery.continueEditing') })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: translate('gallery.delete') })).toHaveLength(1)
+
+    // Continue editing uses the visible version's prompt, not the head's.
+    fireEvent.click(screen.getByRole('button', { name: translate('gallery.continueEditing') }))
+    await waitFor(() => expect((screen.getByDisplayValue('the older prompt') as HTMLTextAreaElement).value).toBe('the older prompt'))
+  })
+
+  it('always lands inside the stack, whatever the step', () => {
     for (const count of [1, 2, 3, 5, 8, 20]) {
       for (let index = 0; index < count; index += 1) {
         for (const step of [-3, -1, 0, 1, 3]) {
@@ -1162,7 +1148,6 @@ describe('version stack', () => {
           expect(next).toBeGreaterThanOrEqual(0)
           expect(next).toBeLessThanOrEqual(Math.max(0, count - 1))
           if (step === 0) expect(next).toBe(index)
-          // A one-step flip from the middle moves exactly one version.
           if (Math.abs(step) === 1 && index + step >= 0 && index + step <= count - 1) {
             expect(next).toBe(index + step)
           }
@@ -1171,103 +1156,23 @@ describe('version stack', () => {
     }
   })
 
-  it('moves the strips to the other side once an older version is on the face', async () => {
-    // The strips always show the versions the user is NOT looking at: the newer
-    // ones to the left, the older ones to the right. Choosing them by position
-    // instead of by relative identity would show the visible print twice, which
-    // reads as a rendering glitch rather than as depth.
-    const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
-    const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
-    const v3 = version('v3000000-0000-4000-8000-000000000003', 'v3 prompt', v2.id)
-    renderPanel({ generations: [v3, v2, v1] })
-    await screen.findByText('v3 prompt')
-
-    fireEvent.click(screen.getByRole('button', { name: translate('stack.version', { index: 3 }) }))
-    await waitFor(() => expect(frontSources()).toEqual([v1.asset?.src]))
-    // Oldest on the face: the two newer versions fan out to the LEFT.
-    expect(fanSources('left')).toEqual([v2.asset?.src, v3.asset?.src])
-    expect(fanSources('right')).toEqual([])
-    // The strips carry their neighbours' pictures on both sides here.
-    for (const strip of fanLayers()) expect(strip.painted).toContain('url(')
-  })
-
-  it('acts on the version the user is looking at, not on the head', async () => {
-    // The visible version IS the card: its download link, its prompt and its
-    // continue-editing action must all describe that version.
-    const v1 = version('v1000000-0000-4000-8000-000000000001', 'the older prompt')
-    const v2 = version('v2000000-0000-4000-8000-000000000002', 'the newer prompt', v1.id)
-    renderPanel({ generations: [v2, v1] })
-    await screen.findByText('the newer prompt')
-
-    fireEvent.click(screen.getByRole('button', { name: translate('stack.version', { index: 2 }) }))
-    await waitFor(() => expect(screen.getByText('the older prompt')).toBeTruthy())
-    // Exactly one reachable action row, and it belongs to the visible version:
-    // the hidden bodies are aria-hidden, so a screen reader and a role query see
-    // one card's worth of actions rather than one per version.
-    expect(screen.getAllByRole('button', { name: translate('gallery.continueEditing') })).toHaveLength(1)
-    expect(screen.getAllByRole('button', { name: translate('gallery.delete') })).toHaveLength(1)
-    const visible = [...document.querySelectorAll('.agnes__stackBody')].filter(
-      (node) => !node.classList.contains('agnes__stackBody--off'),
-    )
-    expect(visible).toHaveLength(1)
-    expect(visible[0]?.textContent).toContain('the older prompt')
-    // And the hidden body really is still in the DOM (that is the anti-jump
-    // guarantee), just not exposed.
-    expect(document.querySelectorAll('.agnes__stackBody')).toHaveLength(2)
-    // The picture shown is the older version's.
-    expect(frontSources()).toEqual([v1.asset?.src])
-  })
-
-  it('expands every version into its own card and collapses back', async () => {
-    const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
-    const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
-    const v3 = version('v3000000-0000-4000-8000-000000000003', 'v3 prompt', v2.id)
-    renderPanel({ generations: [v3, v2, v1] })
-    await screen.findByText('v3 prompt')
-    expect(document.querySelectorAll('.agnes__card')).toHaveLength(1)
-
-    fireEvent.click(screen.getByRole('button', { name: translate('stack.expand') }))
-    await waitFor(() => expect(document.querySelectorAll('.agnes__card')).toHaveLength(3))
-    // Newest first, and each version keeps its own actions.
-    expect(screen.getByText('v1 prompt')).toBeTruthy()
-    expect(screen.getByText('v2 prompt')).toBeTruthy()
-    expect(screen.getByText('v3 prompt')).toBeTruthy()
-    expect(screen.getAllByRole('button', { name: translate('gallery.continueEditing') })).toHaveLength(3)
-
-    fireEvent.click(screen.getByRole('button', { name: translate('stack.collapse') }))
-    await waitFor(() => expect(document.querySelectorAll('.agnes__card')).toHaveLength(1))
-    expect(document.querySelector('.agnes__stack')).not.toBeNull()
-  })
-
   it("keeps the chain in its NEWEST version's gallery position", async () => {
-    // The gallery is newest-first, so a chain must sit where its latest version
-    // belongs: ordering it by the oldest version would push a freshly edited
-    // result down the page, which is the opposite of what the user just did.
     const older = version('a0000000-0000-4000-8000-00000000000a', 'an unrelated apple')
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
-    // Newest first: the chain's head (v2) precedes the unrelated record.
     renderPanel({ generations: [v2, v1, older] })
 
     await screen.findByText('v2 prompt')
-    // The stack element IS the grid cell, so it has to be matched on itself
-    // rather than searched for among its descendants.
     const cells = [...document.querySelectorAll('.agnes__grid > *')]
-    const stackIndex = cells.findIndex((cell) => cell.classList.contains('agnes__stack'))
+    const stackIndex = cells.findIndex((cell) => cell.classList.contains('agnes__stackWrap'))
     const unrelatedIndex = cells.findIndex((cell) => (cell.textContent ?? '').includes('an unrelated apple'))
     expect(stackIndex).toBe(0)
     expect(unrelatedIndex).toBe(1)
-    // And the newest version is the one on the face of the pile.
-    expect(frontSources()).toEqual([v2.asset?.src])
-    // The older chain members are NOT rendered as separate top-level cells.
+    expect(faceSource()).toBe(v2.asset?.src)
     expect(document.querySelectorAll('.agnes__grid .agnes__card')).toHaveLength(2)
   })
 
   it('survives a corrupt lineage that points at itself or in a loop', async () => {
-    // derivedFrom is written by the Host, so a cycle should be impossible — but a
-    // hand-edited or half-restored index must not hang the gallery in an infinite
-    // walk. The guard is a depth bound, and the observable requirement is simply
-    // that every record still renders exactly once.
     const selfish = version('c0000000-0000-4000-8000-00000000000c', 'self cycle')
     const loopA0 = version('d0000000-0000-4000-8000-00000000000d', 'loop a')
     const loopB = version('e0000000-0000-4000-8000-00000000000e', 'loop b', loopA0.id)
@@ -1282,15 +1187,10 @@ describe('version stack', () => {
     await screen.findByText('self cycle')
     expect(screen.getByText('loop a')).toBeTruthy()
     expect(screen.getByText('loop b')).toBeTruthy()
-    // Each orphaned cycle collapses to a single rendered card; nothing is lost and
-    // nothing is rendered twice.
     expect(document.querySelectorAll('.agnes__card')).toHaveLength(3)
   })
 
   it('drops back to a plain card when a deletion leaves one version', async () => {
-    // Delete/clear can reduce a chain at any moment, including while it is
-    // expanded. The card must not keep pile chrome it can no longer justify, and
-    // it must not crash on the now-stale expansion state.
     const v1 = version('v1000000-0000-4000-8000-000000000001', 'v1 prompt')
     const v2 = version('v2000000-0000-4000-8000-000000000002', 'v2 prompt', v1.id)
     const { api } = renderPanel({ generations: [v2, v1] })
@@ -1298,9 +1198,6 @@ describe('version stack', () => {
     fireEvent.click(screen.getByRole('button', { name: translate('stack.expand') }))
     await waitFor(() => expect(document.querySelectorAll('.agnes__card')).toHaveLength(2))
 
-    // Delete the ROOT, which is the harder half: the surviving version still
-    // points at a record that is gone, so the chain must collapse to a plain card
-    // instead of keeping pile chrome or breaking on the stale expansion entry.
     const afterDelete: StudioState = {
       configured: true,
       keySource: 'credential',
@@ -1321,20 +1218,19 @@ describe('version stack', () => {
       confirm.mockRestore()
     }
     await waitFor(() => expect(document.querySelectorAll('.agnes__card')).toHaveLength(1))
-    expect(document.querySelector('.agnes__stack')).toBeNull()
+    expect(document.querySelector('.agnes__stackWrap')).toBeNull()
     expect(screen.queryByRole('button', { name: translate('stack.collapse') })).toBeNull()
   })
 
   it('treats an orphaned continuation as its own chain', async () => {
-    // The source record can be deleted or evicted; the remaining version is still
-    // a real result and must not disappear or break the gallery.
     const orphan = version('v9000000-0000-4000-8000-000000000009', 'a stranded apple', 'gone0000-0000-4000-8000-000000000000')
     renderPanel({ generations: [orphan] })
     await screen.findByText('a stranded apple')
     expect(document.querySelectorAll('.agnes__card')).toHaveLength(1)
-    expect(document.querySelector('.agnes__stack')).toBeNull()
+    expect(document.querySelector('.agnes__stackWrap')).toBeNull()
   })
 })
+
 
 describe('continuous retry', () => {
   /** A retryable failed video, as the Host stores it. */
@@ -1439,11 +1335,20 @@ describe('continuous retry', () => {
     expect(card.querySelector('.agnes__spinner')).not.toBeNull()
   })
 
-  it('reports how many attempts a settled record took', async () => {
+  it('reports how many attempts a settled record took, in the details dialog', async () => {
     const failed = { ...failedVideo(), attempts: 4 }
     renderPanel({ generations: [failed] })
     await screen.findByText('a queue test')
-    expect(screen.getByText(translate('gallery.attempts', { count: 4 }))).toBeTruthy()
+    // The card stays scannable; the attempt count is a detail.
+    expect(screen.queryByText(translate('gallery.attempts', { count: 4 }))).toBeNull()
+    fireEvent.click(screen.getByText('a queue test'))
+    const dialog = await waitFor(() => {
+      const found = document.querySelector('.agnes__detailsDialog')
+      expect(found).not.toBeNull()
+      return found as HTMLElement
+    })
+    expect(within(dialog).getByText(translate('detail.attempts'))).toBeTruthy()
+    expect(within(dialog).getByText('4')).toBeTruthy()
   })
 })
 

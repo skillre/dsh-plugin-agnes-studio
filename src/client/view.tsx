@@ -1437,22 +1437,39 @@ export function chainsOf(generations: readonly Generation[]): VersionChain[] {
 }
 
 /**
- * How many neighbouring versions peek out from behind the front picture.
+ * The version index a flip lands on.
  *
- * Two per side is enough to read as a pile of photos, which is the whole
- * metaphor: WeChat's "合并展示" shows the front picture with the next ones
- * fanning out behind it. Three or more would turn a 190px card into a fan; the
- * badge and the rail state the real count.
+ * Clamped, not wrapped: this is a stack of cards with two ends, and a swipe at
+ * the end that silently jumped back to the other end would read as an ignored
+ * input. Every version stays reachable with the pager's arrows or by expanding.
  */
-const STACK_SLIVERS = 2
+export function stepIndex(index: number, count: number, step: number): number {
+  if (count <= 1) return 0
+  const next = index + step
+  if (next < 0) return 0
+  if (next > count - 1) return count - 1
+  return next
+}
 
 /**
- * How far, in CSS pixels, a horizontal wheel gesture must travel to flip.
+ * How many blank card backs peek out behind the face.
+ *
+ * The reference is WeChat's card stack: the face is exactly the size of a single
+ * card, and the versions below it show only their right/bottom edges. Three fit
+ * because each one steps 4px (`--agnes-deck-step`) and the grid gap is 18px.
+ */
+const STACK_EDGES = 3
+
+/** How long one draw lasts before the target version is committed. */
+const STACK_DRAW_MS = 360
+
+/**
+ * How far, in CSS pixels, a horizontal wheel gesture must travel to draw.
  *
  * Trackpads emit a stream of small deltas during one two-finger swipe, so the
- * travel is accumulated and reset after each flip: one flick is one version,
+ * travel is accumulated and reset after each draw: one flick is one version,
  * and a long flick can walk several. The threshold is deliberately small — this
- * should feel like the photo piles in a chat app, not like a scroll barrier.
+ * should feel like the photo stack in a chat app, not like a scroll barrier.
  */
 const SWIPE_COMMIT = 26
 
@@ -1465,98 +1482,46 @@ const DRAG_START = 12
 /** How far a drag must travel to commit to the neighbouring version. */
 const DRAG_COMMIT = 44
 
-/** How long the "flipping" state lasts after the last wheel or drag input. */
+/** How long without wheel input before the accumulated travel is reset. */
 const SWIPE_IDLE_MS = 420
 
-/**
- * How far one offset step from the face of the deck sits, as a fraction of the
- * picture's width.
- *
- * The steps are small on purpose: this is a deck of prints being fanned, not a
- * carousel. Anything past ~7% reads as a second picture competing with the face
- * rather than as the edge of the next print.
- */
-const DEAL_STEP_X = 0.075
+/** One draw in progress: the record leaving and the one arriving. */
+interface StackSwitch {
+  readonly fromId: string
+  readonly toId: string
+  /** 1 = older (drawn forward), -1 = newer (put back). */
+  readonly dir: 1 | -1
+}
 
-/** How much each step behind the face is scaled down. */
-const DEAL_STEP_SCALE = 0.035
-
-/** How far each step behind the face tilts, in degrees. */
-const DEAL_STEP_ROTATE = 2.4
-
-/**
- * The CSS transform that places one print in the deck.
- *
- * `distance` is the signed offset from the face of the pile: 0 is the face, 1 is
- * the next older print (which sits to the RIGHT, behind the face), -1 the next
- * newer one to the left. Everything past ±2 parks at the same spot, so a long
- * chain does not smear.
- *
- * Returned as a plain string rather than as CSS classes because it is the value
- * CSS interpolates: on a flip, the print that used to be at +1 animates to 0
- * while the print that used to be at 0 animates to -1, and both transitions run
- * from their own stable endpoints. That is what produces the dealing motion —
- * a print sliding up and squaring itself while the one it replaces falls away
- * behind it — instead of the flat crossfade this used to be.
- */
-export function dealTransform(distance: number): string {
-  const offset = Math.max(-2, Math.min(2, distance))
-  if (offset === 0) return 'translate3d(0, 0, 0) rotate(0deg) scale(1)'
-  const side = offset > 0 ? 1 : -1
-  const depth = Math.abs(offset)
-  const x = DEAL_STEP_X * 100 * depth * side
-  const scale = 1 - DEAL_STEP_SCALE * depth
-  const rotate = DEAL_STEP_ROTATE * side * depth
-  // A hair of downward travel: the print tucks under the face instead of
-  // sliding perfectly sideways, which is what makes it read as depth.
-  const y = depth * 1.5
-  return `translate3d(${x}%, ${y}px, 0) rotate(${rotate}deg) scale(${scale})`
+/** Whether the OS asks for reduced motion, so a draw commits without animating. */
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
 }
 
 /**
- * The version index a flip lands on.
- *
- * Clamped, not wrapped: this is a pile of prints with two ends, and a swipe at
- * the end that silently jumped back to the other end would read as an ignored
- * input. Every version stays reachable from the numbered rail.
- */
-export function stepIndex(index: number, count: number, step: number): number {
-  if (count <= 1) return 0
-  const next = index + step
-  if (next < 0) return 0
-  if (next > count - 1) return count - 1
-  return next
-}
-
-/**
- * One lineage rendered as a pile of versions, like a chat app's merged photos.
+ * One lineage rendered as a WeChat-style stack of cards.
  *
  * ## Interaction contract
  *
- * - **Flip.** A horizontal gesture over the picture — a trackpad two-finger
- *   swipe, shift+wheel, a pointer drag, or the left/right arrow keys once
- *   anything in the stack has focus — moves one version at a time. The
- *   neighbouring versions are visible as slivers of their own pictures on
- *   either side, so the pile says what a swipe will reach before it is used.
- * - **Commit.** The version on the face of the pile IS the card: its picture,
- *   its prompt, its facts and its action row. Flipping to an older version is
- *   therefore also how that version is opened, downloaded, continued or
- *   deleted.
- * - **Jump.** The numbered rail below the pile commits to a version directly.
- * - **Escape hatch.** 展开 replaces the pile with one card per version.
- *
- * ## Why flipping cannot shake the card
- *
- * The first two attempts at this component each found a different way to make
- * the card move under the pointer: the original remounted one card per version
- * (a fresh <img> means a fresh decode and an empty frame), and the second
- * reserved its depth with a taller card and a vertical hot zone, so crossing a
- * band changed the layout that was being measured. Here the geometry is fixed
- * before any gesture begins: every version's shot and body stay mounted, all
- * bodies share one grid cell, the picture is a fixed 4:3 box, and both side
- * bands are always reserved. A flip is then an opacity crossfade plus, at most,
- * a small paint-only transform on the picture — never a reflow, a resize, or a
- * remount.
+ * - **Face.** The newest version is the face of the stack, in the same 4:3
+ *   frame as any single card. Flipping to an older version is how that
+ *   version is opened, downloaded, continued or deleted.
+ * - **Card backs.** Up to three blank card backs (`.agnes__stackEdge`) are
+ *   drawn OUTSIDE the card, offset to the right and down. They are decoration:
+ *   no picture is painted on them, they take no layout space, they cannot be
+ *   clicked, and they never cover the face. That is what keeps the face at the
+ *   same size as a single card while still saying "there are more below".
+ * - **Draw.** A horizontal gesture — trackpad swipe, shift+wheel, pointer drag,
+ *   the pager arrows, or the arrow keys — moves one version. The old picture
+ *   is drawn off to the upper left, the new one rises from the card-back
+ *   position and settles; the card backs shift one step forward.
+ * - **Escape hatch.** 展开 replaces the stack with one card per version. The
+ *   expanded first card carries the same toggle pill in the same corner, now
+ *   labelled 收起.
  */
 function VersionStack(props: {
   t: Translate
@@ -1570,6 +1535,7 @@ function VersionStack(props: {
   onRetryAll: (generation: Generation) => void
   onCancelJob: (generation: Generation) => void
   onOpen: (generation: Generation, opener: Element | null) => void
+  onDetails: (generation: Generation, opener: Element | null) => void
   onEdit: (generation: Generation) => void
   onExpand: (rootId: string, expanded: boolean) => void
   expanded: boolean
@@ -1587,48 +1553,49 @@ function VersionStack(props: {
   /**
    * The version the user flipped or clicked to, or null for "whatever is newest".
    *
-   * Held as a record id rather than an index on purpose: a new version settling
-   * shifts every index by one, and an index-based selection would silently slide
-   * to a different picture exactly when the user is watching the new one arrive.
+   * Held as a record id rather than an index: a new version settling shifts
+   * every index by one, and an index-based selection would silently slide to a
+   * different picture exactly when the user is watching the new one arrive.
    */
   const [pinnedId, setPinnedId] = useState<string | null>(null)
-  /** Whether a flip gesture ran recently enough to hide the hint pill. */
-  const [flipping, setFlipping] = useState(false)
-  const stageRef = useRef<HTMLDivElement | null>(null)
+  /** The draw currently animating, or null. */
+  const [switching, setSwitching] = useState<StackSwitch | null>(null)
   const mediaRef = useRef<HTMLDivElement | null>(null)
-  /** The deck of prints inside the picture area. */
-  const deckRef = useRef<HTMLDivElement | null>(null)
   /** Wheel travel accumulated inside the current gesture. */
   const wheelRef = useRef({ travel: 0, at: 0 })
   /** The drag in progress, or null. Tracked in a ref so a move never renders. */
   const dragRef = useRef<{ x: number; y: number; dx: number; active: boolean } | null>(null)
   /** When a drag last ended, so the picture's click can be suppressed. */
   const draggedAt = useRef(0)
-  const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** The timer that commits a draw, cleared on unmount. */
+  const switchTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** The live member list, so a draw can commit even if the Host polled mid-flight. */
+  const membersRef = useRef<readonly Generation[]>(members)
+  membersRef.current = members
 
   useEffect(() => {
     return () => {
-      if (idleTimer.current !== null) clearTimeout(idleTimer.current)
+      if (switchTimer.current !== null) clearTimeout(switchTimer.current)
     }
   }, [])
 
   const at = pinnedId === null ? -1 : members.findIndex((member) => member.id === pinnedId)
-  // A selected version can be deleted or evicted while it is on the face of the
-  // pile, so the resolved index is clamped instead of trusted.
+  // A selected version can be deleted or evicted while it is on the face, so the
+  // resolved index is clamped instead of trusted.
   const index = at < 0 ? 0 : at
   const current = members[index] ?? head
+  /** How many older versions are still behind the face. */
+  const remaining = Math.max(0, members.length - 1 - index)
   const retryJobOf = (generation: Generation): RunningJob | undefined => props.retryJobs.get(generation.id)
 
   /**
    * One version's media, with its own retry/refining state.
    *
-   * Only the face and its two neighbours load eagerly. The old code loaded every
-   * member of a stack eagerly "so a flip is instant", which on a 20-version chain
-   * meant 20 immediately-fetched pictures — each a Host round-trip — on mount.
-   * One flip away is what actually needs to feel instant; the rest can load on
-   * first view.
+   * The face and its immediate neighbours load eagerly: the hidden shots are
+   * already mounted, but `loading="lazy"` would defer exactly the picture a
+   * first draw needs.
    */
-  const mediaOf = (generation: Generation, eager = false): JSX.Element => (
+  const mediaOf = (generation: Generation, eager: boolean): JSX.Element => (
     <CardMedia
       t={t}
       generation={generation}
@@ -1640,7 +1607,7 @@ function VersionStack(props: {
   )
 
   /** One version's body and actions, acting on that version only. */
-  const bodyOf = (generation: Generation): JSX.Element => (
+  const bodyOf = (generation: Generation, versionLabel?: string): JSX.Element => (
     <CardBody
       t={t}
       generation={generation}
@@ -1653,7 +1620,9 @@ function VersionStack(props: {
       onRetryAll={props.onRetryAll}
       onCancelJob={() => props.onCancelJob(generation)}
       onOpen={props.onOpen}
+      onDetails={props.onDetails}
       onEdit={props.onEdit}
+      {...(versionLabel === undefined ? {} : { versionLabel })}
     />
   )
 
@@ -1685,19 +1654,18 @@ function VersionStack(props: {
         onRetryAll={props.onRetryAll}
         onCancelJob={() => props.onCancelJob(head)}
         onOpen={props.onOpen}
+        onDetails={props.onDetails}
         onEdit={props.onEdit}
       />
     )
   }
 
   /*
-   * Expanded: the lineage becomes a header strip plus one ordinary card per
-   * version. The strip is laid out as a full-width grid row (the gallery is a
-   * grid, and a fragment's children are its items), so the versions still read as
-   * one group while each keeps its own actions.
-   *
-   * In multi-select mode every version is its own checkbox instead: that is what
-   * makes "expand a pile, then pick one version" reachable.
+   * Expanded: a header strip plus one ordinary card per version. The strip is
+   * laid out as a full-width grid row (the gallery is a grid, and a fragment's
+   * children are its items), so the versions still read as one group while each
+   * keeps its own actions. The first card carries the collapse pill in the same
+   * corner as the pile's expand pill, so the control never moves.
    */
   if (expanded && props.selecting) {
     return (
@@ -1725,12 +1693,8 @@ function VersionStack(props: {
             {t('stack.versions', { count: members.length })}
           </span>
           <span className="agnes__spacer" />
-          <button type="button" className="agnes__open" onClick={() => onExpand(chain.rootId, false)}>
-            <IconCollapse />
-            {t('stack.collapse')}
-          </button>
         </div>
-        {members.map((member) => {
+        {members.map((member, position) => {
           const job = retryJobOf(member)
           return (
             <GenerationCard
@@ -1746,191 +1710,30 @@ function VersionStack(props: {
               onRetryAll={props.onRetryAll}
               onCancelJob={() => props.onCancelJob(member)}
               onOpen={props.onOpen}
+              onDetails={props.onDetails}
               onEdit={props.onEdit}
+              versionLabel={t('stack.position', { index: position + 1, total: members.length })}
+              {...(position === 0
+                ? {
+                    chrome: (
+                      <button
+                        type="button"
+                        className="agnes__stackExpand"
+                        aria-expanded={true}
+                        aria-label={t('stack.collapse')}
+                        title={t('stack.collapse')}
+                        onClick={() => onExpand(chain.rootId, false)}
+                      >
+                        <IconCollapse />
+                        {t('stack.collapse')}
+                      </button>
+                    ),
+                  }
+                : {})}
             />
           )
         })}
       </>
-    )
-  }
-
-  /**
-   * Move to a version by index.
-   *
-   * Index 0 is the newest, and landing there clears the pin instead of pinning
-   * it, so "follow new versions" stays reachable after the user has flipped
-   * away — a freshly generated edit then still arrives on the face of the pile.
-   */
-  const land = (target: number): void => {
-    const next = members[target]
-    if (next === undefined) return
-    setPinnedId(target === 0 ? null : next.id)
-  }
-  const flip = (step: number): void => land(stepIndex(index, members.length, step))
-
-  /** Keep the hint pill hidden for the duration of one gesture. */
-  const markFlipping = (): void => {
-    setFlipping(true)
-    if (idleTimer.current !== null) clearTimeout(idleTimer.current)
-    idleTimer.current = setTimeout(() => setFlipping(false), SWIPE_IDLE_MS)
-  }
-
-  /**
-   * Trackpad and shift+wheel flipping.
-   *
-   * A vertical wheel is not ours: the gallery column scrolls, and swallowing
-   * that would strand a user whose pointer happens to rest on a picture. Only a
-   * horizontal intent flips, and it accumulates so one flick is one version.
-   */
-  const onWheel = (event: ReactWheelEvent<HTMLDivElement>): void => {
-    const horizontal = event.shiftKey && Math.abs(event.deltaX) < 1 ? event.deltaY : event.deltaX
-    if (Math.abs(horizontal) < 0.5) return
-    const wheel = wheelRef.current
-    const now = Date.now()
-    if (now - wheel.at > SWIPE_IDLE_MS) wheel.travel = 0
-    wheel.at = now
-    wheel.travel += horizontal
-    markFlipping()
-    if (Math.abs(wheel.travel) < SWIPE_COMMIT) return
-    // A positive deltaX means the content itself travels left, which is the
-    // gesture that pulls the next print — the older version fanned out on the
-    // right — into view. Negative travels back toward the newest.
-    const step = wheel.travel > 0 ? 1 : -1
-    wheel.travel = 0
-    flip(step)
-  }
-
-  /** Start tracking a possible drag over the picture. */
-  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    if (event.pointerType === 'mouse' && event.button !== 0) return
-    dragRef.current = { x: event.clientX, y: event.clientY, dx: 0, active: false }
-  }
-
-  /**
-   * Follow the pointer once the gesture is clearly horizontal.
-   *
-   * The picture shifts by a third of the travel and never by more than 28px, so
-   * the drag reads as "this is a sheet I am moving" without ever revealing the
-   * gap behind it. It is a transform on the shots only: paint, not layout.
-   */
-  const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    const drag = dragRef.current
-    if (drag === null) return
-    const dx = event.clientX - drag.x
-    const dy = event.clientY - drag.y
-    if (!drag.active) {
-      // A vertical move belongs to the scrolling column under the finger.
-      if (Math.abs(dx) < DRAG_START || Math.abs(dx) <= Math.abs(dy)) return
-      drag.active = true
-      markFlipping()
-      try {
-        stageRef.current?.setPointerCapture(event.pointerId)
-      } catch {
-        // jsdom and older engines do not implement pointer capture; the gesture
-        // still works while the pointer stays over the stack.
-      }
-    }
-    drag.dx = dx
-    deckRef.current?.style.setProperty('--agnes-drag', `${Math.max(-28, Math.min(28, dx * 0.34))}px`)
-  }
-
-  /** Decide on release whether the drag flipped a version or was a click. */
-  const endDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    const drag = dragRef.current
-    dragRef.current = null
-    deckRef.current?.style.removeProperty('--agnes-drag')
-    if (drag === null || !drag.active) return
-    draggedAt.current = Date.now()
-    try {
-      stageRef.current?.releasePointerCapture(event.pointerId)
-    } catch {
-      // See setPointerCapture: capture is an optimisation, not a requirement.
-    }
-    if (Math.abs(drag.dx) < DRAG_COMMIT) return
-    flip(drag.dx > 0 ? -1 : 1)
-  }
-
-  /**
-   * A drag ends where it started, over a button that opens the viewer: without
-   * this the release would also count as a click and open the lightbox the user
-   * was only trying to flip past.
-   */
-  const onClickCapture = (event: ReactMouseEvent<HTMLDivElement>): void => {
-    if (Date.now() - draggedAt.current > 250) return
-    event.preventDefault()
-    event.stopPropagation()
-  }
-
-  /** Arrow keys flip once focus is anywhere inside the pile (media or rail). */
-  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
-    if (event.key === 'ArrowRight') {
-      flip(1)
-      event.preventDefault()
-      return
-    }
-    if (event.key === 'ArrowLeft') {
-      flip(-1)
-      event.preventDefault()
-    }
-  }
-
-  /**
-   * The versions fanning out behind the face of the pile.
-   *
-   * Each sliver paints the neighbour's OWN picture, cropped to a narrow strip,
-   * which is what makes the pile read as "more prints underneath" instead of as
-   * a decorative bar: the same cue a chat app uses for merged photos. They are
-   * keyed by record id and excluded from the hit test, so a stack whose picture
-   * is being dragged cannot lose the pointer to a sliver.
-   */
-  /**
-   * The versions fanning out behind the face of the pile, per side.
-   *
-   * Each strip is the neighbour's OWN picture cropped to a narrow band, which is
-   * what makes the pile read as "more prints underneath" instead of as a
-   * decorative bar: the same cue a chat app uses for merged photos.
-   */
-  const leftMembers: Generation[] = []
-  const rightMembers: Generation[] = []
-  for (let offset = 1; offset <= STACK_SLIVERS; offset += 1) {
-    const older = members[index + offset]
-    if (older !== undefined) rightMembers.push(older)
-    const newer = members[index - offset]
-    if (newer !== undefined) leftMembers.push(newer)
-  }
-
-  /**
-   * One strip of the fan: a neighbour's own picture, cropped to the gutter.
-   *
-   * These are real elements sitting BESIDE the front print, at a z-index ABOVE
-   * the card. Both of the alternatives fail for observable reasons:
-   * - as siblings BELOW the card, the card's box shadow spreads over the whole
-   *   gutter and paints them out;
-   * - as a background or pseudo-element of the stage, the layer is painted under
-   *   the same shadow, so the strips are drawn and invisible at once.
-   * Above the card is the only place outside its border box that survives its
-   * shadow — and because the strips never overlap the card's box, being above it
-   * covers nothing but the shadow they are meant to replace.
-   */
-  const strip = (member: Generation, side: 'left' | 'right', layer: number): JSX.Element => {
-    const src = member.asset !== undefined && member.kind === 'image' ? member.asset.src : undefined
-    return (
-      <span
-        key={`${side}-${member.id}`}
-        className="agnes__stackStrip"
-        data-side={side}
-        data-layer={layer}
-        /* The picture is a CSS background, and the src is mirrored in a data
-           attribute. Two reasons: the strip is 11px wide, so an <img> with
-           object-fit has to guess which slice to show and can end up painting
-           the part of the shot that happens to be uniform; a background with
-           `cover` plus a centered position is the same crop the browser already
-           does for the card, and it renders in this gutter where a nested
-           replaced element did not. The attribute keeps the strip checkable:
-           "the style mentions a url" is not evidence anything was drawn. */
-        {...(src === undefined ? {} : { 'data-src': src, style: { backgroundImage: `url("${src}")` } })}
-        aria-hidden="true"
-      />
     )
   }
 
@@ -1950,156 +1753,277 @@ function VersionStack(props: {
     )
   }
 
+  /**
+   * Move to a version by index.
+   *
+   * Index 0 is the newest, and landing there clears the pin instead of pinning
+   * it, so "follow new versions" stays reachable after the user has flipped
+   * away — a freshly generated edit then still arrives on the face of the pile.
+   */
+  const land = (target: number): void => {
+    const next = members[target]
+    if (next === undefined) return
+    setPinnedId(target === 0 ? null : next.id)
+  }
+
+  /**
+   * Draw one version with the card-draw animation.
+   *
+   * The state commits only after the animation, so the caption and the pager
+   * change when the new picture has landed. `switching` also acts as the busy
+   * flag: a second draw cannot start mid-flight, and a Host poll that rewrites
+   * the member list cannot desynchronise the animation from the record ids.
+   */
+  const draw = (step: number): void => {
+    if (switching !== null) return
+    const target = stepIndex(index, members.length, step)
+    const next = members[target]
+    if (next === undefined || next.id === current.id) return
+    setSwitching({ fromId: current.id, toId: next.id, dir: step > 0 ? 1 : -1 })
+    if (switchTimer.current !== null) clearTimeout(switchTimer.current)
+    switchTimer.current = setTimeout(() => {
+      const latest = membersRef.current
+      const targetIndex = latest.findIndex((member) => member.id === next.id)
+      // A record can vanish mid-draw (deleted here, evicted by the cap). Falling
+      // back to the newest is the only safe face; a stale id would pin nothing.
+      setPinnedId(targetIndex <= 0 ? null : next.id)
+      setSwitching(null)
+      switchTimer.current = null
+    }, prefersReducedMotion() ? 0 : STACK_DRAW_MS)
+  }
+
+  /**
+   * Trackpad and shift+wheel flipping.
+   *
+   * A vertical wheel is not ours: the gallery column scrolls, and swallowing
+   * that would strand a user whose pointer happens to rest on a picture. Only a
+   * horizontal intent flips, and it accumulates so one flick is one version.
+   */
+  const onWheel = (event: ReactWheelEvent<HTMLDivElement>): void => {
+    if (switching !== null) return
+    const horizontal = event.shiftKey && Math.abs(event.deltaX) < 1 ? event.deltaY : event.deltaX
+    if (Math.abs(horizontal) < 0.5) return
+    const wheel = wheelRef.current
+    const now = Date.now()
+    if (now - wheel.at > SWIPE_IDLE_MS) wheel.travel = 0
+    wheel.at = now
+    wheel.travel += horizontal
+    if (Math.abs(wheel.travel) < SWIPE_COMMIT) return
+    // A positive deltaX means the content itself travels left, which is the
+    // gesture that draws the next card forward.
+    const step = wheel.travel > 0 ? 1 : -1
+    wheel.travel = 0
+    draw(step)
+  }
+
+  /** Start tracking a possible drag over the picture, never over the chrome. */
+  const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (switching !== null) return
+    if (event.pointerType === 'mouse' && event.button !== 0) return
+    const target = event.target as HTMLElement | null
+    if (target?.closest('.agnes__stackChrome') !== null) return
+    dragRef.current = { x: event.clientX, y: event.clientY, dx: 0, active: false }
+  }
+
+  /**
+   * Follow the pointer once the gesture is clearly horizontal.
+   *
+   * The whole hand of shots moves by a third of the travel and never by more
+   * than 28px. It is a transform on the shots only: paint, not layout.
+   */
+  const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const drag = dragRef.current
+    if (drag === null || switching !== null) return
+    const dx = event.clientX - drag.x
+    const dy = event.clientY - drag.y
+    if (!drag.active) {
+      // A vertical move belongs to the scrolling column under the finger.
+      if (Math.abs(dx) < DRAG_START || Math.abs(dx) <= Math.abs(dy)) return
+      drag.active = true
+      try {
+        mediaRef.current?.setPointerCapture(event.pointerId)
+      } catch {
+        // jsdom and older engines do not implement pointer capture; the gesture
+        // still works while the pointer stays over the stack.
+      }
+    }
+    drag.dx = dx
+    mediaRef.current?.style.setProperty('--agnes-drag', `${Math.max(-28, Math.min(28, dx * 0.34))}px`)
+  }
+
+  /** Decide on release whether the drag drew a version or was a click. */
+  const endDrag = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const drag = dragRef.current
+    dragRef.current = null
+    mediaRef.current?.style.removeProperty('--agnes-drag')
+    if (drag === null || !drag.active || switching !== null) return
+    draggedAt.current = Date.now()
+    try {
+      mediaRef.current?.releasePointerCapture(event.pointerId)
+    } catch {
+      // See setPointerCapture: capture is an optimisation, not a requirement.
+    }
+    if (Math.abs(drag.dx) < DRAG_COMMIT) return
+    draw(drag.dx > 0 ? -1 : 1)
+  }
+
+  /**
+   * A drag ends where it started, over a button that opens the viewer: without
+   * this the release would also count as a click and open the lightbox the user
+   * was only trying to draw past.
+   */
+  const onClickCapture = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    if (Date.now() - draggedAt.current > 250) return
+    event.preventDefault()
+    event.stopPropagation()
+  }
+
+  /** Arrow keys draw once focus is anywhere inside the stack. */
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (switching !== null) return
+    if (event.key === 'ArrowRight') {
+      draw(1)
+      event.preventDefault()
+      return
+    }
+    if (event.key === 'ArrowLeft') {
+      draw(-1)
+      event.preventDefault()
+    }
+  }
+
   return (
-    <div
-      className="agnes__stack agnes__stack--pile"
-      data-flipping={flipping ? 'true' : 'false'}
-      onKeyDown={onKeyDown}
-      role="group"
-      aria-label={t('stack.versions', { count: members.length })}
-    >
-      <div
-        className="agnes__stackStage"
-        ref={stageRef}
-        title={t('stack.hint')}
-        data-fan={leftMembers.map((member) => `left:${member.id}`).concat(rightMembers.map((member) => `right:${member.id}`)).join('|')}
-        onWheel={onWheel}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
-        onClickCapture={onClickCapture}
-      >
-        <article className={cardClassName(current, props.retryingIds.has(current.id), refiningId === current.id, ' agnes__card--stacked')}>
-          <div className="agnes__stackMedia" ref={mediaRef}>
-            {/* The deck: the pictures, inset by the gutter the neighbour strips
-                live in. Insetting the PICTURES (rather than growing the card with
-                negative margins) is what keeps every pile the same width as an
-                ordinary card while still showing the fan. */}
-            <div className="agnes__stackDeck" ref={deckRef}>
-              {members.map((member, position) => {
-                const distance = position - index
-                // Everything past the immediate neighbours parks at the same
-                // off-stage spot: a third print two centimetres further out would
-                // make a long chain look like a smear rather than a deck.
-                const offset = Math.max(-2, Math.min(2, distance))
-                return (
-                  <div
-                    key={member.id}
-                    className={distance === 0 ? 'agnes__stackShot agnes__stackShot--on' : 'agnes__stackShot'}
-                    data-offset={offset}
-                    /*
-                     * The dealing transform, written inline on purpose.
-                     *
-                     * Every version keeps its position in the deck expressed as an
-                     * offset from the face, and the flip only moves the face. A
-                     * shot therefore has ONE stable transform per offset, which is
-                     * what lets CSS interpolate it: the print being left behind
-                     * slides out and tilts away while the print being dealt in
-                     * slides up from the opposite side and squares up. Writing
-                     * `none` for the face would break that interpolation, so the
-                     * identity transform is spelled out.
-                     */
-                    style={{ transform: dealTransform(distance) }}
-                    /* Only the visible version is exposed: the hidden ones are
-                       still in the DOM (that is what makes the deal instant), and
-                       without this they would duplicate every button and every
-                       picture description for a screen reader and for role
-                       queries. */
-                    aria-hidden={distance === 0 ? undefined : 'true'}
-                  >
-                    {mediaOf(member, Math.abs(distance) <= 1)}
-                  </div>
-                )
-              })}
-            </div>
-            {/* Older versions fan out to the right of the face of the pile, newer
-                ones to the left once the user has flipped away from the newest.
-                They are SIBLINGS of the deck, not children: the deck clips its own
-                children (that is what makes a dealt print get cut off at the
-                picture edge), so a strip inside it could never paint over the
-                picture. Kept inside the picture area, they never widen the card,
-                so a pile is exactly as wide as any other card and the gallery
-                never scrolls sideways. */}
-            {leftMembers.map((member, layer) => strip(member, 'left', layer))}
-            {rightMembers.map((member, layer) => strip(member, 'right', layer))}
-            <div className="agnes__stackBadge">
-              <IconLayers />
-              {t('stack.badge', { index: index + 1, total: members.length })}
-            </div>
-            {/* The gesture is invisible until someone tries it, so the picture
-                advertises it on hover. Rendered unconditionally and shown by CSS
-                so entering the pile never costs a React render, and retired as
-                soon as the user actually flips — from then on the badge already
-                explains what happened. */}
-            <div className="agnes__stackHint" aria-hidden="true">
-              <IconSwipe />
-              {t('stack.hintShort')}
-            </div>
-          </div>
-          {/*
-           * Every body shares one grid cell, so the card is always as tall as its
-           * tallest version and flipping between versions cannot change its
-           * height. That is the layout half of "it shook".
-           */}
-          <div className="agnes__stackBodies">
-            {members.map((member, position) => (
-              <div
-                key={member.id}
-                className={position === index ? 'agnes__stackBody' : 'agnes__stackBody agnes__stackBody--off'}
-                aria-hidden={position === index ? undefined : 'true'}
-              >
-                {bodyOf(member)}
-              </div>
-            ))}
-          </div>
-        </article>
+    <div className="agnes__stackWrap" data-switching={switching !== null ? 'true' : 'false'}>
+      {/* The blank backs of the cards below the face. They live outside the
+          card, are painted behind it, take no layout space and cannot be
+          clicked: the face stays exactly the size of a single card. */}
+      <div className="agnes__stackDeck" aria-hidden="true">
+        {Array.from({ length: STACK_EDGES }, (_, position) => STACK_EDGES - position).map((depth) => (
+          <span
+            key={depth}
+            className="agnes__stackEdge"
+            data-depth={depth}
+            style={{ opacity: depth <= remaining ? 1 : 0 }}
+          />
+        ))}
       </div>
-      <div className="agnes__stackBar">
+
+      <article className={cardClassName(current, props.retryingIds.has(current.id), refiningId === current.id, ' agnes__card--stack')}>
         <div
-          className="agnes__stackPills"
+          className="agnes__stackMedia"
+          ref={mediaRef}
           role="group"
           aria-label={t('stack.versions', { count: members.length })}
+          tabIndex={0}
+          title={t('stack.hint')}
+          onWheel={onWheel}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={endDrag}
+          onPointerCancel={endDrag}
+          onClickCapture={onClickCapture}
+          onKeyDown={onKeyDown}
         >
-          {members.map((member, position) => (
+          <div className="agnes__stackShots">
+            {members.map((member, position) => {
+              const onFace = member.id === current.id
+              const leaving = switching?.fromId === member.id
+              const arriving = switching?.toId === member.id
+              const classes = ['agnes__stackShot']
+              if (arriving) classes.push(switching?.dir === 1 ? 'is-in-deck' : 'is-in-left')
+              else if (leaving) classes.push(switching?.dir === 1 ? 'is-out-left' : 'is-out-right')
+              else if (onFace) classes.push('is-on')
+              return (
+                <div
+                  key={member.id}
+                  className={classes.join(' ')}
+                  /* Only the version actually being shown is exposed: every
+                     version stays mounted so a draw never re-decodes a picture,
+                     and without this the hidden ones would duplicate every
+                     button and every description for a screen reader. */
+                  aria-hidden={onFace ? undefined : 'true'}
+                >
+                  {mediaOf(member, Math.abs(position - index) <= 1 || arriving)}
+                </div>
+              )
+            })}
+          </div>
+
+          <div className="agnes__stackChrome">
             <button
-              key={member.id}
               type="button"
-              className={position === index ? 'agnes__stackPill agnes__stackPill--on' : 'agnes__stackPill'}
-              aria-current={position === index ? 'true' : undefined}
-              aria-label={t('stack.version', { index: position + 1 })}
-              title={t('stack.version', { index: position + 1 })}
-              onClick={() => setPinnedId(position === 0 ? null : member.id)}
+              className="agnes__stackExpand"
+              aria-expanded={false}
+              aria-label={t('stack.expand')}
+              title={t('stack.expand')}
+              onClick={() => onExpand(chain.rootId, true)}
             >
-              {position + 1}
+              <IconExpand />
+              {t('stack.expand')}
             </button>
+
+            <div className="agnes__stackPager" role="group" aria-label={t('stack.versions', { count: members.length })}>
+              <button
+                type="button"
+                className="agnes__stackArrow"
+                aria-label={t('gallery.prev')}
+                title={t('gallery.prev')}
+                disabled={index === 0 || switching !== null}
+                onClick={() => draw(-1)}
+              >
+                <IconArrowLeft />
+              </button>
+              <span className="agnes__stackCounter" aria-hidden="true">
+                {t('gallery.position', { index: index + 1, total: members.length })}
+              </span>
+              <button
+                type="button"
+                className="agnes__stackArrow"
+                aria-label={t('gallery.next')}
+                title={t('gallery.next')}
+                disabled={index === members.length - 1 || switching !== null}
+                onClick={() => draw(1)}
+              >
+                <IconArrowRight />
+              </button>
+            </div>
+
+            {/* A new version being generated from one of these results is part
+                of the story, so the stack says so without adding a row. */}
+            {pendingFrom === undefined ? null : (
+              <span className="agnes__stackPending" role="status">
+                <span className="agnes__spinner" aria-hidden="true" />
+                {t('stack.pending')}
+              </span>
+            )}
+
+            <span className="agnes__srOnly" role="status" aria-live="polite">
+              {t('stack.position', { index: index + 1, total: members.length })}
+            </span>
+          </div>
+        </div>
+
+        {/*
+         * Every body shares one grid cell, so the card is always as tall as its
+         * tallest version and drawing a card cannot change its height. That is
+         * the layout half of "it shook".
+         */}
+        <div className="agnes__stackBodies">
+          {members.map((member, position) => (
+            <div
+              key={member.id}
+              className={position === index ? 'agnes__stackBody' : 'agnes__stackBody agnes__stackBody--off'}
+              aria-hidden={position === index ? undefined : 'true'}
+            >
+              {bodyOf(member)}
+            </div>
           ))}
         </div>
-        {/* A new version being generated from one of these results is part of the
-            story, so the pile says so. The placeholder card itself stays in the
-            grid: it is a JOB with no record yet, and hiding it would make the
-            panel look idle while work is really running. */}
-        {pendingFrom === undefined ? null : (
-          <span className="agnes__stackPending" role="status">
-            <span className="agnes__spinner" aria-hidden="true" />
-            {t('stack.pending')}
-          </span>
-        )}
-        <span className="agnes__spacer" />
-        <button
-          type="button"
-          className="agnes__open"
-          aria-label={t('stack.expand')}
-          title={t('stack.expand')}
-          onClick={() => onExpand(chain.rootId, true)}
-        >
-          <IconExpand />
-          {t('stack.expand')}
-        </button>
-      </div>
+      </article>
     </div>
   )
 }
+
 
 // ---------------------------------------------------------------------------
 // Continuous retry
@@ -2164,30 +2088,55 @@ function PendingCard(props: { t: Translate; kind: MediaKind; onCancel: () => voi
   )
 }
 
-/**
- * The facts row data for one record, shared by the card and the stack.
- *
- * `retrying` is passed in rather than read here so the caller decides on what the
- * Host is doing; the stack renders hidden bodies whose retry state must still be
- * correct when they become visible.
- */
-function cardFacts(t: Translate, generation: Generation, retrying: boolean): string[] {
+/** The pixel dimensions of a finished record, when known. */
+function cardDimensions(generation: Generation): string | undefined {
   const asset = generation.asset
-  const took = formatSeconds(generation.durationMs)
-  const dimensions =
-    asset?.width !== undefined && asset?.height !== undefined ? `${String(asset.width)}×${String(asset.height)}` : undefined
-  return [
-    ...(generation.derivedFrom === undefined ? [] : [t('gallery.derivedFrom', { id: generation.derivedFrom.slice(0, 8) })]),
-    dimensions,
-    // A record being retried still describes its failed attempt until the new one
-    // settles, so its old duration is dropped: it would otherwise read as the
-    // runtime of the attempt the user is watching.
-    ...(retrying || took === '' ? [] : [t('gallery.took', { seconds: took })]),
-    ...(generation.attempts !== undefined && generation.attempts > 1
-      ? [t('gallery.attempts', { count: generation.attempts })]
-      : []),
-    ...paramFacts(generation),
-  ].filter((entry): entry is string => entry !== undefined && entry !== '')
+  if (asset?.width === undefined || asset?.height === undefined) return undefined
+  return `${String(asset.width)}×${String(asset.height)}`
+}
+
+/**
+ * The one-line summary the card shows.
+ *
+ * Deliberately tiny: prompt, model, pixel size, and (only in the expanded group)
+ * the version label. Everything else lives in the details dialog — the card's
+ * job is to be scannable, not to be a debug printout.
+ */
+function cardMeta(generation: Generation, versionLabel?: string): string[] {
+  const dimensions = cardDimensions(generation)
+  return [generation.model, ...(dimensions === undefined ? [] : [dimensions]), ...(versionLabel === undefined ? [] : [versionLabel])]
+}
+
+/** One label/value row in the details dialog; omitted when empty. */
+function DetailRow(props: { label: string; value: string | undefined }): JSX.Element | null {
+  const { label, value } = props
+  if (value === undefined || value === '') return null
+  return (
+    <div className="agnes__detailRow">
+      <dt>{label}</dt>
+      <dd title={value}>{value}</dd>
+    </div>
+  )
+}
+
+/** Read one flattened parameter as display text, skipping empty values. */
+function paramValue(generation: Generation, key: string): string | undefined {
+  const value = generation.params[key]
+  if (value === undefined || value === null || value === '') return undefined
+  return String(value)
+}
+
+/** A local, human-readable timestamp for the details dialog. */
+function formatTimestamp(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  return date.toLocaleString(undefined, {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
 }
 
 /**
@@ -2222,26 +2171,35 @@ function CardMedia(props: {
   /**
    * Load the picture immediately instead of lazily.
    *
-   * A stack keeps every version mounted so the crossfade is instant, and
-   * `loading="lazy"` would defeat that: the images the pointer has not reached
-   * yet are exactly the ones that are still off-screen-ish and therefore still
-   * deferred, so the first flip toward an older version would fade in an empty
-   * frame and then pop. The stack is also bounded to a handful of pictures, so
-   * loading them eagerly costs little.
+   * A stack keeps every version mounted so a draw is instant; `loading="lazy"`
+   * would defer exactly the picture the first draw needs. Only the face and its
+   * immediate neighbours are marked eager, so a long chain does not fetch every
+   * picture on mount.
    */
   eager: boolean
   onOpen: (generation: Generation, opener: Element | null) => void
+  /** Optional corner control (the expand / collapse pill). */
+  chrome?: ReactNode
 }): JSX.Element {
-  const { t, generation, retrying, retryJob, eager, onOpen } = props
+  const { t, generation, retrying, retryJob, eager, onOpen, chrome } = props
   const asset = generation.asset
   const isImage = generation.kind === 'image'
   const waitUntil = retryWaitUntil(retryJob)
+
+  /** Wrap the media so the chrome can sit in the corner without nesting a
+      button inside the picture button. */
+  const framed = (content: JSX.Element): JSX.Element => (
+    <div className="agnes__thumbWrap">
+      {content}
+      {chrome ?? null}
+    </div>
+  )
 
   if (retrying) {
     /* The card the user clicked BECOMES the progress card: same slot, same
        history row, so restarting a failed task cannot look like a second task
        appearing next to it. */
-    return (
+    return framed(
       <div className="agnes__thumbFrame">
         {/* A waiting retry keeps the failed picture's frame but dims the
             shimmer: nothing is being generated yet, and a moving animation
@@ -2256,12 +2214,12 @@ function CardMedia(props: {
             <RetryCountdown t={t} until={waitUntil} />
           )}
         </span>
-      </div>
+      </div>,
     )
   }
 
   if (asset !== undefined && isImage) {
-    return (
+    return framed(
       <button
         type="button"
         className="agnes__thumbButton"
@@ -2275,7 +2233,7 @@ function CardMedia(props: {
           loading={eager ? 'eager' : 'lazy'}
           decoding="async"
           /* A native image drag would start the browser's own drag-and-drop and
-             fire pointercancel, which is exactly the gesture the pile listens
+             fire pointercancel, which is exactly the gesture the stack listens
              for. Nothing in this panel needs to drag a picture out, so the
              thumbnail is never a drag source. */
           draggable={false}
@@ -2286,28 +2244,35 @@ function CardMedia(props: {
             {t('gallery.viewer')}
           </span>
         </span>
-      </button>
+      </button>,
     )
   }
 
   if (asset !== undefined) {
-    return (
+    return framed(
       <div className="agnes__thumbFrame">
         <video className="agnes__thumb agnes__thumb--contain" src={asset.src} controls preload="metadata" />
-      </div>
+      </div>,
     )
   }
 
-  return (
+  return framed(
     <div className="agnes__thumbFrame">
       <div className="agnes__thumbEmpty">
         <IconAlert />
       </div>
-    </div>
+    </div>,
   )
 }
 
-/** The prompt, facts and action row of one card. */
+/**
+ * The prompt, summary and action row of one card.
+ *
+ * The prompt + summary is a real button that opens the details dialog; the
+ * action row sits outside it so no interactive element is nested. The picture
+ * above keeps its own viewer button, which is why clicking the image does not
+ * open the details dialog.
+ */
 function CardBody(props: {
   t: Translate
   generation: Generation
@@ -2320,30 +2285,59 @@ function CardBody(props: {
   onRetryAll: (generation: Generation) => void
   onCancelJob: () => void
   onOpen: (generation: Generation, opener: Element | null) => void
+  onDetails: (generation: Generation, opener: Element | null) => void
   onEdit: (generation: Generation) => void
+  /** Shown in the summary only inside an expanded group. */
+  versionLabel?: string
 }): JSX.Element {
-  const { t, generation, retrying, retryJob, refining, disabled, onDelete, onRetry, onRetryAll, onCancelJob, onOpen, onEdit } =
-    props
+  const {
+    t,
+    generation,
+    retrying,
+    retryJob,
+    refining: _refining,
+    disabled,
+    onDelete,
+    onRetry,
+    onRetryAll,
+    onCancelJob,
+    onOpen,
+    onDetails,
+    onEdit,
+    versionLabel,
+  } = props
   const asset = generation.asset
   const isImage = generation.kind === 'image'
   const failed = generation.status === 'failed'
   const waitUntil = retryWaitUntil(retryJob)
   const attempt = retryJob?.attempt
   const maxAttempts = retryJob?.maxAttempts
-  const facts = cardFacts(t, generation, retrying)
+  const summary = cardMeta(generation, versionLabel)
 
   return (
     <div className="agnes__cardBody">
-      <p className="agnes__promptText">{generation.prompt}</p>
-      <div className="agnes__facts">
-        <span className="agnes__fact">{generation.model}</span>
-        {facts.map((fact) => (
-          <span className="agnes__fact" key={fact}>
-            <span className="agnes__factDot" aria-hidden="true" />
-            {fact}
-          </span>
-        ))}
-      </div>
+      <button
+        type="button"
+        className="agnes__cardBodyBtn"
+        title={t('card.details')}
+        onClick={(event) => onDetails(generation, event.currentTarget)}
+      >
+        {/* A span, not a <p>: the trigger is a <button>, whose content model is
+            phrasing content. The stylesheet gives it the same block clamp. */}
+        <span className="agnes__promptText">{generation.prompt}</span>
+        <span className="agnes__meta">
+          {summary.map((entry, position) => (
+            <span className="agnes__metaEntry" key={`${entry}-${String(position)}`}>
+              {position === 0 ? null : <span className="agnes__metaDot" aria-hidden="true" />}
+              <span className={position === 0 ? 'agnes__metaModel' : undefined}>{entry}</span>
+            </span>
+          ))}
+        </span>
+        <span className="agnes__more" aria-hidden="true">
+          {t('card.details')} ›
+        </span>
+      </button>
+
       {retrying ? (
         /* One progress surface per task: the stale failure text and its retry
            button give way to the retry's own state and one cancel action,
@@ -2446,6 +2440,261 @@ function CardBody(props: {
 }
 
 /**
+ * The full record behind one card.
+ *
+ * Every field here is already in `Generation`; the dialog only decides what to
+ * show. That is the point of the change: the card stays scannable, and the
+ * parameters, timing, lineage and failure code remain available one click away.
+ * The picture keeps its own viewer: the thumbnail opens the lightbox above the
+ * dialog instead of navigating anywhere.
+ */
+function CardDetails(props: {
+  t: Translate
+  generation: Generation
+  version: { index: number; total: number }
+  expanded: boolean
+  retrying: boolean
+  retryJob: RunningJob | undefined
+  refining: boolean
+  disabled: boolean
+  opener: Element | null
+  onClose: () => void
+  onOpen: (generation: Generation, opener: Element | null) => void
+  onEdit: (generation: Generation) => void
+  onDelete: (id: string) => void
+  onRetry: (generation: Generation) => void
+  onRetryAll: (generation: Generation) => void
+  onCancelJob: (generation: Generation) => void
+  onExpandAll: () => void
+}): JSX.Element {
+  const { t, generation, version, expanded, retrying, retryJob, disabled, opener, onClose, onOpen, onEdit, onDelete, onRetry, onRetryAll, onCancelJob, onExpandAll } = props
+  const closeRef = useRef<HTMLButtonElement | null>(null)
+  const [copied, setCopied] = useState(false)
+  const asset = generation.asset
+  const isImage = generation.kind === 'image'
+  const failed = generation.status === 'failed'
+  const waitUntil = retryWaitUntil(retryJob)
+  const attempt = retryJob?.attempt
+  const maxAttempts = retryJob?.maxAttempts
+  const pixels = cardDimensions(generation)
+  const references = generation.request?.references.length ?? 0
+  const took = formatSeconds(generation.durationMs)
+
+  // Land focus on the safe control, and return it to the card on close. The
+  // lightbox uses the same convention, so a keyboard user is never dropped at
+  // the top of the gallery.
+  useEffect(() => {
+    closeRef.current?.focus()
+    return () => {
+      if (opener instanceof HTMLElement && typeof opener.focus === 'function') opener.focus()
+    }
+  }, [opener])
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      // The image viewer sits above this dialog and owns Escape while it is
+      // open: closing both would drop the user two layers back for one key.
+      if (document.querySelector('.agnes__lightbox') !== null) return
+      event.preventDefault()
+      onClose()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
+
+  const copyPrompt = (): void => {
+    const clipboard = typeof navigator === 'undefined' ? undefined : navigator.clipboard
+    if (clipboard === undefined) return
+    void clipboard
+      .writeText(generation.prompt)
+      .then(() => setCopied(true))
+      .catch(() => setCopied(false))
+  }
+
+  const closeOnBackdrop = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    if (event.target === event.currentTarget) onClose()
+  }
+
+  return (
+    <div className="agnes__detailsBackdrop" onClick={closeOnBackdrop}>
+      <div className="agnes__detailsDialog" role="dialog" aria-modal="true" aria-label={t('detail.title')}>
+        <header className="agnes__detailsHead">
+          <span className="agnes__detailsTitle">{t('detail.title')}</span>
+          <button
+            ref={closeRef}
+            type="button"
+            className="agnes__detailsClose"
+            aria-label={t('detail.close')}
+            title={t('detail.close')}
+            onClick={onClose}
+          >
+            <IconClose />
+          </button>
+        </header>
+
+        <div className="agnes__detailsBody">
+          <div className="agnes__detailsPreviewRow">
+            {asset !== undefined ? (
+              <button
+                type="button"
+                className="agnes__detailsThumbBtn"
+                aria-label={t('gallery.viewer')}
+                onClick={(event) => onOpen(generation, event.currentTarget)}
+              >
+                {isImage ? (
+                  <img className="agnes__detailsThumb" src={asset.src} alt={generation.prompt.slice(0, 160)} />
+                ) : (
+                  <video className="agnes__detailsThumb" src={asset.src} muted preload="metadata" />
+                )}
+              </button>
+            ) : (
+              <span className="agnes__detailsThumb agnes__detailsThumb--empty">
+                <IconAlert />
+              </span>
+            )}
+            <div className="agnes__detailsPromptWrap">
+              <p className="agnes__detailsPrompt">{generation.prompt}</p>
+              <span className="agnes__detailsSub">
+                {version.total > 1 ? t('detail.version', { index: version.index + 1, total: version.total }) : null}
+                {retrying ? (
+                  <>
+                    {version.total > 1 ? ' · ' : null}
+                    {attempt !== undefined && maxAttempts !== undefined && maxAttempts > 1
+                      ? t('retry.attempt', { index: attempt, total: maxAttempts })
+                      : t('hint.retrying')}
+                  </>
+                ) : null}
+              </span>
+              <button type="button" className="agnes__detailsCopy" onClick={copyPrompt}>
+                {copied ? t('detail.copied') : t('detail.copyPrompt')}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <div className="agnes__detailsSection">{t('detail.params')}</div>
+            <dl className="agnes__detailsGrid">
+              <DetailRow label={t('detail.model')} value={generation.model} />
+              <DetailRow label={t('detail.provider')} value={generation.providerLabel ?? generation.provider} />
+              <DetailRow label={t('detail.kind')} value={isImage ? t('tab.image') : t('tab.video')} />
+              <DetailRow label={t('detail.size')} value={paramValue(generation, 'size')} />
+              <DetailRow label={t('detail.ratio')} value={paramValue(generation, 'ratio')} />
+              <DetailRow label={t('detail.pixels')} value={pixels} />
+              <DetailRow label={t('detail.duration')} value={paramValue(generation, 'seconds')} />
+              <DetailRow label={t('detail.references')} value={references === 0 ? undefined : String(references)} />
+              <DetailRow label={t('detail.seed')} value={paramValue(generation, 'seed')} />
+              <DetailRow
+                label={t('detail.attempts')}
+                value={generation.attempts === undefined || generation.attempts <= 1 ? undefined : String(generation.attempts)}
+              />
+            </dl>
+          </div>
+
+          <div>
+            <div className="agnes__detailsSection">{t('detail.record')}</div>
+            <dl className="agnes__detailsGrid">
+              <DetailRow label={t('detail.took')} value={took === '' ? undefined : t('detail.seconds', { seconds: took })} />
+              <DetailRow label={t('detail.createdAt')} value={formatTimestamp(generation.createdAt)} />
+              <DetailRow label={t('detail.recordId')} value={generation.id} />
+              <DetailRow
+                label={t('detail.derivedFrom')}
+                value={generation.derivedFrom === undefined ? undefined : generation.derivedFrom.slice(0, 8)}
+              />
+              <DetailRow label={t('detail.upstreamId')} value={generation.upstreamId} />
+              <DetailRow label={t('detail.errorCode')} value={generation.errorCode} />
+            </dl>
+          </div>
+
+          {failed ? <p className="agnes__detailsError">{generation.error ?? t('status.failed')}</p> : null}
+
+          {retrying && waitUntil !== undefined ? (
+            <p className="agnes__detailsError">
+              <RetryCountdown t={t} until={waitUntil} />
+            </p>
+          ) : null}
+
+          {version.total > 1 && !expanded ? (
+            <button type="button" className="agnes__detailsExpand" onClick={onExpandAll}>
+              <IconLayers />
+              {t('detail.expandAll')}
+            </button>
+          ) : null}
+        </div>
+
+        <footer className="agnes__detailsFoot">
+          {asset !== undefined && isImage ? (
+            <button type="button" className="agnes__open" onClick={(event) => onOpen(generation, event.currentTarget)}>
+              <IconExpand />
+              {t('gallery.open')}
+            </button>
+          ) : null}
+          {asset !== undefined ? (
+            <a
+              className="agnes__open"
+              href={asset.src}
+              download={`agnes-${generation.id}${extensionFor(asset.mediaType)}`}
+            >
+              <IconDownload />
+              {t('gallery.download')}
+            </a>
+          ) : null}
+          {!failed && isImage && asset !== undefined ? (
+            <button type="button" className="agnes__open" disabled={disabled} onClick={() => onEdit(generation)}>
+              <IconSpark />
+              {t('gallery.continueEditing')}
+            </button>
+          ) : null}
+          {failed ? (
+            <button type="button" className="agnes__open" disabled={disabled} onClick={() => onEdit(generation)}>
+              <IconSpark />
+              {t('gallery.editFailed')}
+            </button>
+          ) : null}
+          {failed && generation.retryable === true ? (
+            <>
+              <button type="button" className="agnes__open" disabled={disabled} onClick={() => onRetry(generation)}>
+                <IconReset />
+                {t('gallery.retry')}
+              </button>
+              <button type="button" className="agnes__open" disabled={disabled} onClick={() => onRetryAll(generation)}>
+                <IconLoop />
+                {t('gallery.retryAll')}
+              </button>
+            </>
+          ) : null}
+          {retrying ? (
+            <button type="button" className="agnes__open" onClick={() => onCancelJob(generation)}>
+              {t('action.cancelJob')}
+            </button>
+          ) : null}
+          <span className="agnes__spacer" />
+          <button
+            type="button"
+            className="agnes__iconBtn agnes__iconBtn--danger"
+            disabled={disabled}
+            aria-label={t('gallery.delete')}
+            title={t('gallery.delete')}
+            onClick={() => {
+              if (confirmInBrowser(t('gallery.confirmDelete'))) {
+                onDelete(generation.id)
+                onClose()
+              }
+            }}
+          >
+            <IconTrash />
+          </button>
+          <button type="button" className="agnes__detailsDone" onClick={onClose}>
+            {t('detail.close')}
+          </button>
+        </footer>
+      </div>
+    </div>
+  )
+}
+
+
+/**
  * One gallery card in multi-select mode.
  *
  * The whole card is a single `role="checkbox"` button on purpose: entering the
@@ -2539,16 +2788,30 @@ function GenerationCard(props: {
   onRetry: (generation: Generation) => void
   onCancelJob: () => void
   onOpen: (generation: Generation, opener: Element | null) => void
+  /** Open the full record (the card's prompt + summary is the trigger). */
+  onDetails: (generation: Generation, opener: Element | null) => void
   /** Load this record back into the composer (continue editing / edit & retry). */
   onEdit: (generation: Generation) => void
   /** Start the Host-owned continuous retry loop for this record. */
   onRetryAll: (generation: Generation) => void
   disabled: boolean
+  /** Optional corner control, used by the expanded first card's 收起 pill. */
+  chrome?: ReactNode
+  /** Shown in the summary only inside an expanded group. */
+  versionLabel?: string
 }): JSX.Element {
-  const { t, generation, retrying, retryJob, refining } = props
+  const { t, generation, retrying, retryJob, refining, chrome, versionLabel } = props
   return (
     <article className={cardClassName(generation, retrying, refining)}>
-      <CardMedia t={t} generation={generation} retrying={retrying} retryJob={retryJob} eager={false} onOpen={props.onOpen} />
+      <CardMedia
+        t={t}
+        generation={generation}
+        retrying={retrying}
+        retryJob={retryJob}
+        eager={false}
+        onOpen={props.onOpen}
+        {...(chrome === undefined ? {} : { chrome })}
+      />
       <CardBody
         t={t}
         generation={generation}
@@ -2561,7 +2824,9 @@ function GenerationCard(props: {
         onRetryAll={props.onRetryAll}
         onCancelJob={props.onCancelJob}
         onOpen={props.onOpen}
+        onDetails={props.onDetails}
         onEdit={props.onEdit}
+        {...(versionLabel === undefined ? {} : { versionLabel })}
       />
     </article>
   )
@@ -2601,6 +2866,16 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
    * expanded across the Host polls that rewrite every record object.
    */
   const [expandedChains, setExpandedChains] = useState<ReadonlySet<string>>(() => new Set<string>())
+  /**
+   * The record whose details dialog is open, if any.
+   *
+   * Only the id is stored: the Host poll rewrites every record object, so the
+   * dialog must read the live record rather than a snapshot captured at click
+   * time. `rootId`/`index`/`total` describe the lineage for the "expand all"
+   * action and the version line, and survive the same rewrites because they are
+   * derived from the chain, not from the record object.
+   */
+  const [details, setDetails] = useState<{ id: string; opener: Element | null; rootId?: string; index: number; total: number } | null>(null)
   /**
    * Whether the left composer column is collapsed.
    *
@@ -3066,6 +3341,9 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
     // it first: "select then delete" is not something a single open card can
     // offer, and a modal that hides the thing being picked is a trap.
     setViewingId(null)
+    // The details dialog is a modal too; leaving it up would hide the pick
+    // surface the mode is about to turn the gallery into.
+    setDetails(null)
     setPicked(new Set())
     setSelecting(true)
   }, [])
@@ -3197,6 +3475,47 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
     },
     [viewable, viewingIndex],
   )
+
+  /**
+   * Open the details dialog for one record.
+   *
+   * The chain position is resolved from the live gallery order so the dialog can
+   * say "版本 2 / 3" and offer "展开全部版本" without every card having to pass
+   * a context object down.
+   */
+  const openDetails = useCallback(
+    (generation: Generation, opener: Element | null) => {
+      const chain = chains.find((entry) => entry.members.some((member) => member.id === generation.id))
+      const position = chain?.members.findIndex((member) => member.id === generation.id) ?? 0
+      setDetails({
+        id: generation.id,
+        opener,
+        index: position < 0 ? 0 : position,
+        total: chain?.members.length ?? 1,
+        ...(chain === undefined ? {} : { rootId: chain.rootId }),
+      })
+    },
+    [chains],
+  )
+  const closeDetails = useCallback(() => setDetails(null), [])
+  /** The live record behind the dialog; a deleted/evicted one closes the dialog. */
+  const detailRecord = details === null ? undefined : generations.find((generation) => generation.id === details.id)
+  useEffect(() => {
+    if (details !== null && detailRecord === undefined) setDetails(null)
+  }, [details, detailRecord])
+  const expandDetailsChain = useCallback(() => {
+    const rootId = details?.rootId
+    if (rootId === undefined) {
+      setDetails(null)
+      return
+    }
+    setExpandedChains((current) => {
+      const updated = new Set(current)
+      updated.add(rootId)
+      return updated
+    })
+    setDetails(null)
+  }, [details])
 
   // A record can vanish under the viewer (deleted here, evicted by the history
   // cap, cleared from another window). Leaving the overlay up would show a
@@ -3761,6 +4080,7 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
                     if (job !== undefined) void cancelJob(job.id)
                   }}
                   onOpen={openViewer}
+                  onDetails={openDetails}
                 />
               ))}
             </div>
@@ -3769,6 +4089,37 @@ export function StudioPage({ api, locale, t }: StudioPageProps): JSX.Element {
       </div>
 
       <span className="agnes__hint">{t('hint.key')}</span>
+
+      {details !== null && detailRecord !== undefined ? (
+        <CardDetails
+          t={t}
+          generation={detailRecord}
+          version={{ index: details.index, total: details.total }}
+          expanded={details.rootId !== undefined && expandedChains.has(details.rootId)}
+          retrying={retryingRecordIds.has(detailRecord.id)}
+          retryJob={retryJobs.get(detailRecord.id)}
+          refining={refineSource?.id === detailRecord.id}
+          disabled={disabled}
+          opener={details.opener}
+          onClose={closeDetails}
+          onOpen={openViewer}
+          onEdit={(generation) => {
+            beginRefine(generation)
+            closeDetails()
+          }}
+          onDelete={(id) => {
+            void deleteOne(id)
+            closeDetails()
+          }}
+          onRetry={(generation) => void retryRecord(generation)}
+          onRetryAll={(generation) => void retryRecordAll(generation)}
+          onCancelJob={(generation) => {
+            const job = retryJobs.get(generation.id)
+            if (job !== undefined) void cancelJob(job.id)
+          }}
+          onExpandAll={expandDetailsChain}
+        />
+      ) : null}
 
       {viewing !== undefined && viewing.asset !== undefined ? (
         <ImageViewer
