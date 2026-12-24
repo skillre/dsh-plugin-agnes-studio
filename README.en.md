@@ -1,6 +1,6 @@
 # @skillre/dsh-plugin-agnes-studio
 
-> Status: 0.9.0 · verified on DSH `0.2.2-rc.2` and `0.2.2-rc.5` (2026-12)
+> Status: 0.10.1 · verified on DSH `0.4.0-alpha.1` (2026-12)
 
 A general **media studio**: image/video providers, models, keys and parameters are configured in DSH
 Settings, or by an agent through conversation. Five built-in drivers (Agnes, Volcengine Ark,

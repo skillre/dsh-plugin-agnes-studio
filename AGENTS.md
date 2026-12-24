@@ -5,7 +5,7 @@
 - GitHub: `skillre/dsh-plugin-agnes-studio`
 - npm: `@skillre/dsh-plugin-agnes-studio`
 - Row ID: `skillre-agnes-studio`
-- Generated against DSH `0.2.2-rc.5` on `2026-12-03`
+- Migrated to and verified on DSH `0.4.0-alpha.1` on `2026-12-24`
 
 ## How this plugin is built
 

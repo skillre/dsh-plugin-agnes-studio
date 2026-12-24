@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.1
+
+### Patch Changes
+
+- **迁移到 DSH `0.4.0-alpha.1`**：`engines.dsh` 更新为 `^0.4.0-alpha.1`；Cordis peer/dev
+  对齐 `4.2.2-alpha.3`，Schemastery 对齐 `3.20.2-alpha.3`，客户端改用 React `19.3.1`
+  与对应类型。修复 React 19 移除全局 `JSX` 命名空间后的客户端类型错误。
+- **验证**：`npm run check` 全绿（333 项测试、类型检查、publint、打包检查）；在隔离
+  `DSH_HOME` 中用 `0.4.0-alpha.1` CLI 完成 tarball 安装、配置行核对、有界启动、鉴权
+  与 `state`/`providers` API 检查，并用真实 headless Chrome 验证侧栏入口、工作室面板
+  渲染及控制台无错误。
+
 ## 0.10.0
 
 ### Minor Changes

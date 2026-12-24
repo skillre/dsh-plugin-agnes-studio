@@ -1,0 +1,41 @@
+{
+  "package": "@skillre/dsh-plugin-agnes-studio",
+  "version": "0.10.1",
+  "dsh": "0.4.0-alpha.1",
+  "runtime": {
+    "cordis": "4.2.2-alpha.3",
+    "schemastery": "3.20.2-alpha.3",
+    "react": "19.3.1"
+  },
+  "requirements": {
+    "before": ">=0.2.2-rc.1 <0.3.0",
+    "after": "^0.4.0-alpha.1"
+  },
+  "tarball": {
+    "filename": "skillre-dsh-plugin-agnes-studio-0.10.1.tgz",
+    "files": 60,
+    "bytes": 199706,
+    "integrity": "sha512-+7ROzkQiuj8vKxFXpuQlhSs0Afgj7Q8kQy3ZfS0thsD9KpaUMG6QXl66WnnWCoz/9bhnCCAih4/sEZdygPk4wA==",
+    "sha256": "a74be2f2ed26b2785f5e2fea8ef7695f15fafe7ac414228815676d124cfa86cc"
+  },
+  "checks": [
+    "npm run check: typecheck + 333 tests + build + publint + pack dry-run",
+    "target cli --version -> 0.4.0-alpha.1",
+    "isolated profile init -> exit 0",
+    "isolated tarball install -> exit 0, @skillre/dsh-plugin-agnes-studio 0.10.1 added",
+    "isolated --dump-config contains the skillre-agnes-studio row",
+    "bounded real startup -> URL published, no error/incompatible/inactive/skipped log lines",
+    "api unauthenticated -> refused with 401",
+    "token exchange -> 303 with browser cookie",
+    "api action=state -> ok, configured=false, keySource=none, 1 synthesized default provider, 5 built-in models",
+    "api action=providers -> ok",
+    "api invalid action -> structured bad-request envelope",
+    "authenticated page -> 200 with DSH boot document containing the plugin client entry",
+    "real headless Chrome -> shell boot, sidebar entry, studio panel rendered, browser console clean",
+    "isolated profile and browser scratch cleanup -> verified removed"
+  ],
+  "cleanup": {
+    "ownedProfileRemoved": true,
+    "browserScratchRemoved": true
+  }
+}
